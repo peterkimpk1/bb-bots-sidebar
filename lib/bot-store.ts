@@ -1,3 +1,4 @@
+import { threadOwnership, type RetirementInterval } from "./thread-ownership";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { metadataSchema, sectionSchema, type BotMetadata, type BotSection } from "../contract";
@@ -12,9 +13,8 @@ export function createBotStore(bb: BbPluginApi) {
     "CREATE TABLE bot_project_owners (project_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, assigned_at INTEGER NOT NULL)",
     "CREATE INDEX bot_project_owners_by_bot ON bot_project_owners(bot_id)",
     "ALTER TABLE bot_starts ADD COLUMN project_id TEXT",
-    // Threads created while a bot was retired. They are never routed to it by
-    // default, even after it is unretired.
-    "CREATE TABLE bot_thread_exclusions (thread_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id), recorded_at INTEGER NOT NULL)",
+    "CREATE TABLE bot_retirement_intervals (id INTEGER PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, start INTEGER NOT NULL, end INTEGER CHECK(end >= start))",
+    "CREATE UNIQUE INDEX bot_open_retirement ON bot_retirement_intervals(bot_id) WHERE end IS NULL",
   ]);
   const legacySchema = metadataSchema.omit({ stateReady: true, legacyHomeProjectId: true }).extend({ homePath: z.string(), homeProjectId: z.string().nullable() }).strict();
   const raw = (id: string) => db.prepare("SELECT data FROM bots WHERE id = ?").get(id) as { data: string } | undefined;
@@ -56,8 +56,7 @@ export function createBotStore(bb: BbPluginApi) {
     if (existing && existing !== botId) throw new Error("Conversation already belongs to another bot");
     db.prepare("INSERT OR IGNORE INTO bot_threads(thread_id,bot_id) VALUES (?,?)").run(threadId, botId);
   };
-  const excluded = (threadId: string) => Boolean(db.prepare("SELECT 1 FROM bot_thread_exclusions WHERE thread_id = ?").get(threadId));
-  const exclude = (threadId: string, botId: string) => { db.prepare("INSERT OR IGNORE INTO bot_thread_exclusions(thread_id,bot_id,recorded_at) VALUES (?,?,?)").run(threadId, botId, Date.now()); };
+  const retirementIntervals = () => db.prepare("SELECT bot_id AS botId, start, end FROM bot_retirement_intervals ORDER BY id").all() as RetirementInterval[];
   const ownerQuery = "SELECT p.project_id AS projectId, p.bot_id AS botId, p.assigned_at AS assignedAt FROM bot_project_owners p JOIN bots b ON b.id = p.bot_id WHERE EXISTS (SELECT 1 FROM json_each(b.data, '$.linkedProjectIds') j WHERE j.value = p.project_id)";
   const rawProjectOwner = (projectId: string) => db.prepare("SELECT bot_id AS botId FROM bot_project_owners WHERE project_id = ?").get(projectId) as { botId: string } | undefined;
   const projectOwner = (projectId: string) => db.prepare(`${ownerQuery} AND p.project_id = ?`).get(projectId) as ProjectOwnership | undefined;
@@ -81,7 +80,7 @@ export function createBotStore(bb: BbPluginApi) {
     }).immediate();
   }
   return {
-    get, list, save, state, setState, owner, bind, excluded, projectOwner, projectOwners, ownedProjects, saveWithProjects,
+    get, list, save, state, setState, owner, bind, retirementIntervals, projectOwner, projectOwners, ownedProjects, saveWithProjects,
     changeProjectRole(id: string, projectId: string, action: "join" | "leave" | "own" | "release") {
       return db.transaction(() => {
         const bot = get(id); if (!bot) throw new Error("Bot no longer exists");
@@ -122,28 +121,31 @@ export function createBotStore(bb: BbPluginApi) {
         return { botId, changed: true, joined };
       }).immediate();
     },
-    // A fork or child created after its bot retired stays plain, even after an
-    // unretire. Older threads still join their bot, so live work keeps its identity.
-    inherit(threadId: string, botId: string, projectId: string | null, createdAt: number) {
+    transitionRetirement(botId: string, retired: boolean) {
       return db.transaction(() => {
-        const bot = get(botId);
-        if (bot?.retiredAt && !owner(threadId) && createdAt >= Date.parse(bot.retiredAt)) { exclude(threadId, botId); return null; }
-        return this.adoptInherited(threadId, botId, projectId);
+        const current = this.require(botId);
+        if (Boolean(current.retiredAt) === retired) return { bot: current, changed: false };
+        const { retiredAt: _previous, ...bot } = current;
+        const now = Date.now();
+        if (retired) db.prepare("INSERT INTO bot_retirement_intervals(bot_id,start) VALUES (?,?)").run(botId, now);
+        else db.prepare("UPDATE bot_retirement_intervals SET end = MAX(start, ?) WHERE bot_id = ? AND end IS NULL").run(now, botId);
+        return { bot: save({ ...bot, ...(retired ? { retiredAt: new Date(now).toISOString() } : {}), updatedAt: nextTimestamp(bot.updatedAt) }), changed: true };
       }).immediate();
     },
     bindProjectDefault(threadId: string, projectId: string, createdAt: number): string | null {
       return db.transaction(() => {
-        if (owner(threadId)) return owner(threadId);
-        if (excluded(threadId)) return null;
-        const project = projectOwner(projectId);
-        // Treat the claim's entire millisecond conservatively: a pre-existing
-        // pending thread can share its timestamp with the ownership change.
-        if (!project || createdAt <= project.assignedAt) return null;
-        // A retired owner takes no new conversations. Recording that keeps the
-        // thread in Chats even if the owner is unretired before its first turn.
-        if (get(project.botId)?.retiredAt) { exclude(threadId, project.botId); return null; }
-        bind(threadId, project.botId);
-        return project.botId;
+        const root = { id: threadId, parentThreadId: null, createdAt };
+        const result = threadOwnership(threadId, owner, () => root, retirementIntervals(), projectOwner(projectId));
+        if (!("botId" in result) || !result.botId) return null;
+        bind(threadId, result.botId);
+        return result.botId;
+      }).immediate();
+    },
+    setMain(botId: string, threadId: string) {
+      return db.transaction(() => {
+        const bot = this.require(botId);
+        bind(threadId, botId);
+        return save({ ...bot, mainThreadId: threadId, updatedAt: nextTimestamp(bot.updatedAt) });
       }).immediate();
     },
     databasePath: db.name,
@@ -163,7 +165,6 @@ export function createBotStore(bb: BbPluginApi) {
     },
     require(id: string) { const bot = get(id); if (!bot) throw new Error("Bot no longer exists"); return bot; },
     saveAll(bots: BotMetadata[]) { db.transaction(() => { bots.forEach(save); })(); },
-    exclusions(): string[] { return (db.prepare("SELECT thread_id AS threadId FROM bot_thread_exclusions ORDER BY thread_id").all() as { threadId: string }[]).map(row => row.threadId); },
     bindings(): { threadId: string; botId: string }[] { return db.prepare("SELECT thread_id AS threadId, bot_id AS botId FROM bot_threads ORDER BY thread_id").all() as { threadId: string; botId: string }[]; },
     sections(): BotSection[] { return (state<unknown[]>("sections") ?? []).map((value) => sectionSchema.parse(value)).sort((a, b) => a.order - b.order); },
     saveSections(sections: BotSection[]) { setState("sections", sections.map((value) => sectionSchema.parse(value))); },
@@ -178,7 +179,6 @@ export function createBotStore(bb: BbPluginApi) {
         const unbound = db.prepare("DELETE FROM bot_threads WHERE bot_id = ?").run(id).changes;
         db.prepare("DELETE FROM bot_starts WHERE bot_id = ?").run(id);
         db.prepare("DELETE FROM bot_project_owners WHERE bot_id = ?").run(id);
-        db.prepare("DELETE FROM bot_thread_exclusions WHERE bot_id = ?").run(id);
         db.prepare("DELETE FROM bot_state WHERE key IN (?, ?, ?)").run(`legacy-state:${id}`, `legacy-record:${id}`, `private-state-warning:${id}`);
         if (db.prepare("DELETE FROM bots WHERE id = ?").run(id).changes !== 1) throw new Error("Bot no longer exists");
         return unbound;

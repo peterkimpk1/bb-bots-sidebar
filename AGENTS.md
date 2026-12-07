@@ -257,11 +257,11 @@ or reintroduce hover toolbars when making unrelated changes.
   desk, and any settings write that changes `desk` or `deskOverride` (guarded in `applyState`).
   Never refuse native dispatch (`message.dispatch`) into any of its conversations, desk included:
   live children wait on gate wakes and replies, and children report to the desk. The bb-bots
-  rollout pauses a retired bot's check-ins; this plugin does not block automations. A fork or child created after retirement stays plain
-  (configuration, routing and tool resolution all skip the retired bot) and is recorded in
-  `bot_thread_exclusions`, which outlives an unretire. Never rebind or unbind existing threads. A retired bot stays in `bots_list` with its main pointer and bindings, because
+  rollout pauses a retired bot's check-ins; this plugin does not block automations. An unbound fork or child created during a retirement interval stays plain after unretire.
+  Resolve every unbound step against the candidate bot’s durable retirement intervals;
+  configuration, routing, tools, desk readers and sidebars share the same ownership rule. Never rebind or unbind existing threads. A retired bot stays in `bots_list` with its main pointer and bindings, because
   Factory metrics, Factory pages and the bb-bots child archiver read desks from it. Never drop it
   from `bots_list`; only the sidebar UI leaves it out. Unretiring removes the field.
-  Retirement, a conversation start with its automatic project join, and each per-bot desk
+  Retirement, message delivery through host acceptance, a conversation start with its automatic project join, and each per-bot desk
   replacement hold the `lifecycle:<botId>` lock end to end. Lock order is lifecycle, then
   `registry`, then the bot's own key; code that holds either of the later two never takes it.

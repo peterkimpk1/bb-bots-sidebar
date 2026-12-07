@@ -21,7 +21,7 @@ describe("explicit conversation ownership", () => {
     const owners = conversationOwners([
       thread("root", 1), thread("old-child", 2, { parentThreadId: "root" }),
       thread("new-child", 3, { parentThreadId: "root" }), thread("grandchild", 4, { parentThreadId: "new-child" }),
-    ], [{ threadId: "root", botId: "one" }], ["new-child"]);
+    ], [{ threadId: "root", botId: "one" }], [{ botId: "one", start: 3, end: 4 }]);
     expect([...owners]).toEqual([["root", "one"], ["old-child", "one"]]);
   });
   it("does not infer ownership from a project or loop on malformed parent cycles", () => {
@@ -99,4 +99,20 @@ describe("conversation folding", () => {
     expect(ids(result.mainChildren)).toEqual(["main-child"]);
     expect(ids(result.childrenByParent.get("main")!)).toEqual(["main-child"]);
   });
+});
+
+it("applies the bots_list snapshot to parent-only rows, including an unloaded fork ancestor", () => {
+  const bindings = [{ threadId: "desk", botId: "one" }, { threadId: "override", botId: "two" }];
+  const rows = [
+    thread("older-fork", 8), thread("during", 10, { parentThreadId: "desk" }),
+    thread("later", 21, { parentThreadId: "unloaded" }), thread("override", 10, { parentThreadId: "during" }),
+  ];
+  const intervals = [{ botId: "one", start: 10, end: 20 }];
+  const lineage = [
+    { id: "older-fork", parentThreadId: null, sourceThreadId: "desk", createdAt: 8 },
+    { id: "unloaded", parentThreadId: null, sourceThreadId: "desk", createdAt: 9 },
+  ];
+  expect([...conversationOwners(rows, bindings, intervals, lineage)]).toEqual([
+    ["older-fork", "one"], ["later", "one"], ["override", "two"],
+  ]);
 });
