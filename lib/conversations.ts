@@ -1,4 +1,4 @@
-import { threadOwnership, type RetirementInterval, type ThreadLineage, type OwnershipThread } from "./thread-ownership";
+import { threadOwnership } from "./thread-ownership";
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { orderConversations } from "./conversation-order";
 
@@ -11,17 +11,12 @@ export function isWorking(thread: PluginSidebarThread): boolean {
 export function conversationOwners(
   threads: readonly PluginSidebarThread[],
   bindings: readonly { threadId: string; botId: string }[],
-  intervals: readonly RetirementInterval[] = [],
-  lineage: readonly ThreadLineage[] = [],
 ): Map<string, string> {
   const direct = new Map(bindings.map(({ threadId, botId }) => [threadId, botId]));
-  const byId = new Map<string, OwnershipThread>(lineage.map(row => [row.id, row]));
-  for (const row of threads) {
-    byId.set(row.id, { ...row, sourceThreadId: row.sourceThreadId ?? byId.get(row.id)?.sourceThreadId ?? null });
-  }
+  const byId = new Map(threads.map(row => [row.id, row]));
   const owners = new Map<string, string>();
   for (const row of threads) {
-    const result = threadOwnership(row.id, id => direct.get(id), id => byId.get(id), intervals);
+    const result = threadOwnership(row.id, id => direct.get(id), id => byId.get(id));
     if ("botId" in result && result.botId) owners.set(row.id, result.botId);
   }
   return owners;

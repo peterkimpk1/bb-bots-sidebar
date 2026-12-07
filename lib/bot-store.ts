@@ -1,4 +1,3 @@
-import { threadOwnership, type RetirementInterval } from "./thread-ownership";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { metadataSchema, sectionSchema, type BotMetadata, type BotSection } from "../contract";
@@ -13,8 +12,6 @@ export function createBotStore(bb: BbPluginApi) {
     "CREATE TABLE bot_project_owners (project_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, assigned_at INTEGER NOT NULL)",
     "CREATE INDEX bot_project_owners_by_bot ON bot_project_owners(bot_id)",
     "ALTER TABLE bot_starts ADD COLUMN project_id TEXT",
-    "CREATE TABLE bot_retirement_intervals (id INTEGER PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, start INTEGER NOT NULL, end INTEGER CHECK(end >= start))",
-    "CREATE UNIQUE INDEX bot_open_retirement ON bot_retirement_intervals(bot_id) WHERE end IS NULL",
   ]);
   const legacySchema = metadataSchema.omit({ stateReady: true, legacyHomeProjectId: true }).extend({ homePath: z.string(), homeProjectId: z.string().nullable() }).strict();
   const raw = (id: string) => db.prepare("SELECT data FROM bots WHERE id = ?").get(id) as { data: string } | undefined;
@@ -56,7 +53,6 @@ export function createBotStore(bb: BbPluginApi) {
     if (existing && existing !== botId) throw new Error("Conversation already belongs to another bot");
     db.prepare("INSERT OR IGNORE INTO bot_threads(thread_id,bot_id) VALUES (?,?)").run(threadId, botId);
   };
-  const retirementIntervals = () => db.prepare("SELECT bot_id AS botId, start, end FROM bot_retirement_intervals ORDER BY id").all() as RetirementInterval[];
   const ownerQuery = "SELECT p.project_id AS projectId, p.bot_id AS botId, p.assigned_at AS assignedAt FROM bot_project_owners p JOIN bots b ON b.id = p.bot_id WHERE EXISTS (SELECT 1 FROM json_each(b.data, '$.linkedProjectIds') j WHERE j.value = p.project_id)";
   const rawProjectOwner = (projectId: string) => db.prepare("SELECT bot_id AS botId FROM bot_project_owners WHERE project_id = ?").get(projectId) as { botId: string } | undefined;
   const projectOwner = (projectId: string) => db.prepare(`${ownerQuery} AND p.project_id = ?`).get(projectId) as ProjectOwnership | undefined;
@@ -80,7 +76,7 @@ export function createBotStore(bb: BbPluginApi) {
     }).immediate();
   }
   return {
-    get, list, save, state, setState, owner, bind, retirementIntervals, projectOwner, projectOwners, ownedProjects, saveWithProjects,
+    get, list, save, state, setState, owner, bind, projectOwner, projectOwners, ownedProjects, saveWithProjects,
     changeProjectRole(id: string, projectId: string, action: "join" | "leave" | "own" | "release") {
       return db.transaction(() => {
         const bot = get(id); if (!bot) throw new Error("Bot no longer exists");
@@ -126,19 +122,19 @@ export function createBotStore(bb: BbPluginApi) {
         const current = this.require(botId);
         if (Boolean(current.retiredAt) === retired) return { bot: current, changed: false };
         const { retiredAt: _previous, ...bot } = current;
-        const now = Date.now();
-        if (retired) db.prepare("INSERT INTO bot_retirement_intervals(bot_id,start) VALUES (?,?)").run(botId, now);
-        else db.prepare("UPDATE bot_retirement_intervals SET end = MAX(start, ?) WHERE bot_id = ? AND end IS NULL").run(now, botId);
-        return { bot: save({ ...bot, ...(retired ? { retiredAt: new Date(now).toISOString() } : {}), updatedAt: nextTimestamp(bot.updatedAt) }), changed: true };
+        return { bot: save({ ...bot, ...(retired ? { retiredAt: new Date().toISOString() } : {}), updatedAt: nextTimestamp(bot.updatedAt) }), changed: true };
       }).immediate();
     },
     bindProjectDefault(threadId: string, projectId: string, createdAt: number): string | null {
       return db.transaction(() => {
-        const root = { id: threadId, parentThreadId: null, createdAt };
-        const result = threadOwnership(threadId, owner, () => root, retirementIntervals(), projectOwner(projectId));
-        if (!("botId" in result) || !result.botId) return null;
-        bind(threadId, result.botId);
-        return result.botId;
+        const existing = owner(threadId);
+        if (existing) return existing;
+        const project = projectOwner(projectId);
+        // The project claim must predate this new root. Only active owners
+        // accept project defaults; native parent/fork inheritance is separate.
+        if (!project || createdAt <= project.assignedAt || this.require(project.botId).retiredAt) return null;
+        bind(threadId, project.botId);
+        return project.botId;
       }).immediate();
     },
     setMain(botId: string, threadId: string) {

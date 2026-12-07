@@ -26,3 +26,9 @@ export function refuseRetiredDeskSettings(bot: Retirable, before: Record<string,
   if (!bot.retiredAt) return;
   if ([DESK_SETTING, DESK_OVERRIDE_SETTING].some((key) => canonical(before[key]) !== canonical(after[key]))) refuseRetired(bot);
 }
+
+// Ordering selects a live bot's desk. Retirement freezes the saved pointer,
+// including null or a desk that has since been archived.
+export function reportedDeskId(bot: Pick<BotMetadata, "retiredAt" | "mainThreadId">, first: string | undefined) {
+  return bot.retiredAt ? bot.mainThreadId : first ?? null;
+}

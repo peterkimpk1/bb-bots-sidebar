@@ -1,4 +1,3 @@
-import type { RetirementInterval, ThreadLineage } from "./lib/thread-ownership";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { DragEvent, PointerEvent as ReactPointerEvent, ReactElement } from "react";
 import { createPortal } from "react-dom";
@@ -119,8 +118,6 @@ function useBotData() {
   const [sections, setSections] = useState<BotSection[]>([]);
   const [projects, setProjects] = useState<ProjectOption[]>([]);
   const [threadBindings, setThreadBindings] = useState<Array<{ threadId: string; botId: string }>>([]);
-  const [retirementIntervals, setRetirementIntervals] = useState<RetirementInterval[]>([]);
-  const [threadLineage, setThreadLineage] = useState<ThreadLineage[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [personalProjectId, setPersonalProjectId] = useState<string | null>(null);
   const [projectOwners, setProjectOwners] = useState<ProjectOwner[]>([]);
@@ -146,8 +143,6 @@ function useBotData() {
         setSections(result.sections);
         setProjects(result.projects);
         setThreadBindings(result.threadBindings);
-        setRetirementIntervals(result.retirementIntervals ?? []);
-        setThreadLineage(result.threadLineage ?? []);
         setWarnings(result.warnings);
         setPersonalProjectId(result.personalProjectId);
         setProjectOwners(result.projectOwners ?? []);
@@ -172,7 +167,7 @@ function useBotData() {
     previousConnection.current = connectionState;
   }, [connectionState, refresh]);
   useRealtime("project-bots-changed", refresh);
-  return { rpc, bots, hosts, sections, projects, threadBindings, retirementIntervals, threadLineage, warnings, personalProjectId, projectOwners, loaded, error, refresh };
+  return { rpc, bots, hosts, sections, projects, threadBindings, warnings, personalProjectId, projectOwners, loaded, error, refresh };
 }
 
 function BotEditor({ target, hosts, sections, projects, bots, projectOwners, onClose, onCreate, onUpdate, onCreateSection, onCreateProject, onBrowseProjects }: ProjectCreationActions & {
@@ -605,7 +600,7 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const navigate = useBbNavigate();
   const portalScope = usePortalScopeProps();
   const [conversation, setConversation] = useState<ConversationTarget | null>(null);
-  const { rpc, bots: listedBots, hosts, sections, projects, threadBindings, retirementIntervals, threadLineage, warnings, personalProjectId, projectOwners, loaded, error, refresh } = useBotData();
+  const { rpc, bots: listedBots, hosts, sections, projects, threadBindings, warnings, personalProjectId, projectOwners, loaded, error, refresh } = useBotData();
   // Retired bots stay in bots_list for other readers of their desks, but take no
   // new work, so the sidebar leaves them out. Their bindings still keep their
   // conversations out of Chats; BB's own thread list still shows them.
@@ -648,7 +643,7 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
     void refresh();
   }, [projectCatalog, refresh]);
   const wakeups = useRef(new Set<string>());
-  const owners = useMemo(() => conversationOwners(sidebar.threads, threadBindings, retirementIntervals, threadLineage), [sidebar.threads, threadBindings, retirementIntervals, threadLineage]);
+  const owners = useMemo(() => conversationOwners(sidebar.threads, threadBindings), [sidebar.threads, threadBindings]);
   const assignmentRequests = useRef(new Set<string>());
   const conversationDrop = useConversationDrop((thread, value) => {
     const { botId, placeFirst } = JSON.parse(value) as { botId: string; placeFirst: boolean };

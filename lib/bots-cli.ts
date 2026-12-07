@@ -6,7 +6,7 @@ import { listBotConversations, listedOwners } from "./bot-conversations";
 import { conversationRoots, orderConversations } from "./conversation-order";
 import type { DeskDeps, DeskReplaceResult, DeskService, DeskStatus } from "./desk-service";
 import type { DeskModel } from "./desk";
-import { refuseRetired } from "./retirement";
+import { refuseRetired, reportedDeskId } from "./retirement";
 
 const USAGE = `bb bots list [--json] [--limit 1-100] [--offset N]
 bb bots message <bot-id-or-exact-name> <message> [--thread <conversation-id>] [--json]
@@ -175,14 +175,14 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
           return { exitCode: failed ? 1 : 0, stdout: options.json ? JSON.stringify({ results }) : formatDeskResults(results, (id) => store.get(id)?.name ?? id) };
         }
         if (options.command === "list") {
-          const all = store.list();
           const { activity, firstThreads } = await listActivity(ctx);
           const projects = new Map((await bb.sdk.projects.list()).map(project => [project.id, project.name]));
+          const all = store.list();
           const bots = all.slice(options.offset, options.offset + options.limit).map((bot) => {
             const owned = new Set(store.ownedProjects(bot.id));
             const project = (id: string) => ({ id, name: projects.get(id) ?? "Unavailable project" });
             return ({
-            id: bot.id, name: bot.name, role: bot.role, mainThreadId: firstThreads.get(bot.id) ?? null,
+            id: bot.id, name: bot.name, role: bot.role, mainThreadId: reportedDeskId(bot, firstThreads.get(bot.id)),
             linkedProjectCount: bot.linkedProjectIds.length, ownedProjectCount: store.ownedProjects(bot.id).length,
             hidden: bot.hiddenUntilActivity, visibility: bot.hiddenUntilActivity ? "hidden" : "visible",
             status: activity.get(bot.id) ?? "idle",
@@ -193,8 +193,8 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
           const nextOffset = options.offset + bots.length < all.length ? options.offset + bots.length : null;
           const value = { bots, total: all.length, nextOffset };
           return { exitCode: 0, stdout: options.json ? JSON.stringify(value) : [
-            "BOT ID (MESSAGE TARGET)\tNAME\tSTATUS\tVISIBILITY\tOWNED PROJECTS\tJOINED PROJECTS\tROLE\tFIRST CONVERSATION\tRETIRED",
-            ...bots.map((bot) => [bot.id, printable(bot.name), bot.status, bot.visibility, bot.ownedProjects.map(p => printable(p.name)).join(", ") || "—", bot.joinedProjects.map(p => printable(p.name)).join(", ") || "—", printable(bot.role), bot.mainThreadId ?? "No conversations", bot.retiredAt?.slice(0, 10) ?? "—"].join("\t")),
+            "BOT ID (MESSAGE TARGET)\tNAME\tSTATUS\tVISIBILITY\tOWNED PROJECTS\tJOINED PROJECTS\tROLE\tDESK CONVERSATION\tRETIRED",
+            ...bots.map((bot) => [bot.id, printable(bot.name), bot.status, bot.visibility, bot.ownedProjects.map(p => printable(p.name)).join(", ") || "—", bot.joinedProjects.map(p => printable(p.name)).join(", ") || "—", printable(bot.role), bot.mainThreadId ?? "No desk", bot.retiredAt?.slice(0, 10) ?? "—"].join("\t")),
             ...(nextOffset !== null ? [`More bots: bb bots list --offset ${nextOffset} --limit ${options.limit}`] : []),
             `${bots.length} shown; ${all.length} total.`,
             'Message: bb bots message <bot-id> "Your message"',

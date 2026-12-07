@@ -319,7 +319,7 @@ working, then error, then idle. Visibility separately reflects the bot's hidden 
 
 ### Desks
 
-A bot's **desk** is its first ordered conversation, where `bb bots message` and
+An active bot's **desk** is its first ordered conversation, where `bb bots message` and
 scheduled check-ins arrive. Desks grow, and every new message makes the model
 reread them, so they are replaced from time to time:
 
@@ -359,7 +359,7 @@ bb bots retire Chief       # or the bot ID; --json prints {botId, name, retiredA
 bb bots unretire Chief
 ```
 
-Retiring opens a retirement interval and sets the bot's `retiredAt` to the same instant in ISO format. The bot stays in `bb bots list` and in the `bots_list` RPC, which returns
+Retiring prepares the bot’s private state and records the current ISO time in `retiredAt`. The bot stays in `bb bots list` and in the `bots_list` RPC, which returns
 `retiredAt` for every bot (null when active), with its `mainThreadId`, thread
 order and thread bindings unchanged. Tools that read its desk from `bots_list`
 keep treating it as a desk. Its conversations open, archive and pin as before,
@@ -373,51 +373,29 @@ refuses with an error that names the bot and the date it retired:
 - `bb bots message --spawn`;
 - new conversations: `conversation_create` (the bot's + and New conversation
   actions), `conversation_fork`, and `conversation_assign` (assigning or dropping
-  a chat on it);
+  a chat on it), and `conversation_nest` into a retired bot’s conversation;
 - desk replacement and desk model switching: `bb bots desk` and `desk_replace`.
   `bb bots desk --all` skips retired bots;
 - any settings write that changes `desk` or `deskOverride`: `state_apply`,
   `bot_update_state`, `state_update` and the editor. Other settings stay editable;
 - moving its desk with `main_set`, or unassigning the desk.
 
-BB uses the thread's creation time to determine whether it can inherit a bot.
-A direct binding always wins. For an unbound child or fork, follow its parent
-(or its fork source when it has no parent) to the nearest binding. If **any**
-unbound thread on that path was created within that bot's retirement intervals,
-the thread stays plain, including after unretire. An older unbound child can
-still inherit its bot. Only a new root eligible for project-owner routing can
-default to a project owner, subject to the same creation-time check. Explicit
-bot starts continue to use the server-issued start token. Nesting cannot give
-a retired bot new work or detach work that inherits its identity.
+A direct thread binding wins. Otherwise a conversation inherits its nearest
+bound parent or fork source. Native children and forks of a retired bot's
+conversations continue its work with the same instructions and state tools,
+including after unretire. A retired project owner receives no new root chats
+through automatic project routing.
 
-**Reading ownership from `bots_list`.** The RPC keeps every bot, its saved
-`mainThreadId`, and its durable `threadBindings` entries (`{threadId, botId}`).
-The CLI's `list --json` reports the first visible ordered root as its
-`mainThreadId`. The RPC supplies two more arrays for sidebar readers:
+The `bots_list` RPC includes every bot, its saved `mainThreadId`, its thread
+order, and `retiredAt` (ISO time or null). Its `threadBindings` entries are
+`{threadId, botId}`. Readers can follow the parent and fork links supplied by BB
+to resolve inherited ownership. The CLI listing and desk status use the first
+visible ordered root for an active bot. For a retired bot both report the saved
+desk ID, even if its conversation is archived, or null if it has no saved desk.
 
-- `retirementIntervals` replaces the draft `threadExclusions` ID list. Each
-  entry is `{botId, start, end}` in epoch milliseconds. A null end is open.
-  Both endpoints are inclusive because BB cannot order two events within a
-  millisecond. Unretiring closes the open row. Later retirements append rows.
-- `threadLineage` supplies `{id, parentThreadId, sourceThreadId, createdAt}` for
-  known unbound conversations that inherit a bot. These ancestry records
-  supply missing parent rows and fork-source links for
-  clients whose sidebar provides only `id`, `parentThreadId`, and `createdAt`.
-
-Start at the requested ID. Check for a binding before loading its row. Follow
-the live row's parent, then its source if it has no parent. Use the snapshot's
-source when the client lacks that field, and the snapshot row when an ancestor
-is unloaded. At the first binding, check the timestamps of all traversed
-unbound rows against that one bot's intervals. A blocked path, a cycle, or a
-path ending without a binding has no owner. Missing arrays from a server
-predating retirement default to empty. Refresh the snapshot on
-`project-bots-changed`.
-
-BB's synchronous configuration hook omits creation time. The plugin reads live
-ancestry on reload and before retirement, and observes creation and dispatch.
-If the hook sees an unbound thread with an unknown creation time and its
-candidate bot has retirement history, it withholds bot instructions and tools.
-First dispatch resolves the dated thread before first-turn configuration.
+Retiring a legacy bot finishes its one-time state import under the bot’s lock
+before freezing `desk` and `deskOverride`. If the legacy source is unavailable,
+retirement uses the existing cached-state fallback.
 
 The plugin never refuses native dispatch, so no live child is orphaned. Every
 conversation, desk included, still receives `bb thread tell`, gate wakes,

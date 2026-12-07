@@ -7,7 +7,7 @@ import { nextTimestamp } from "./bot-store";
 import type { BotStartRequest } from "./handoff";
 import { conversationRoots, orderConversations } from "./conversation-order";
 import { ownedConversationProjectId } from "./worktree-launch";
-import { refuseRetired } from "./retirement";
+import { refuseRetired, reportedDeskId } from "./retirement";
 import { deskHandover, deskSettings, deskSettingsChange, deskStartRequest, deskTitle, effectiveDesk, type DeskModel, type DeskOverride, type DeskSource, type LiveChild } from "./desk";
 
 type ListedThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
@@ -80,11 +80,13 @@ export function createDeskService({ bb, store, prepare, personalProjectId, exclu
   async function status(): Promise<DeskStatus[]> {
     const threads = await liveThreads(bb, true);
     const desks = await desksByBot(threads);
+    const byId = new Map(threads.map(thread => [thread.id, thread]));
     return Promise.all(store.list().map(async (bot) => {
-      const desk = desks.get(bot.id) ?? null;
+      const deskId = reportedDeskId(bot, desks.get(bot.id)?.id);
+      const desk = deskId ? byId.get(deskId) : null;
       const effective = effectiveDesk(bot);
       const base = { botId: bot.id, name: bot.name, ...deskSettings(bot.settings), effective: effective.model, effectiveSource: effective.source };
-      if (!desk) return { ...base, deskId: null, deskTitle: null, providerId: null, model: null, reasoningLevel: null, contextTokens: null, liveChildren: 0 };
+      if (!desk) return { ...base, deskId, deskTitle: null, providerId: null, model: null, reasoningLevel: null, contextTokens: null, liveChildren: deskId ? children(threads, deskId).length : 0 };
       const [running, context] = await Promise.all([runningModel(desk.id), bb.sdk.threads.context({ threadId: desk.id }).catch(() => null)]);
       return {
         ...base, deskId: desk.id, deskTitle: desk.title ?? desk.titleFallback, providerId: desk.providerId,
