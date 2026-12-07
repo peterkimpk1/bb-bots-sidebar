@@ -417,6 +417,8 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     retirement_set: ({ botId, retired }) => setRetired(botId, retired),
     main_set: ({ botId, threadId }) => serial(botId, async () => {
+      // Moving a retired bot's desk would refuse messages into a live conversation.
+      refuseRetired(store.require(botId));
       if (await resolveOwner(threadId) !== botId) throw new Error("Conversation does not belong to this bot");
       const thread = await bb.sdk.threads.get({ threadId });
       if (thread.archivedAt !== null) throw new Error("Restore this conversation before making it main");
@@ -472,6 +474,10 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true } as const;
     }),
     conversation_unassign: ({ threadId }) => serial("registry", async () => {
+      // A retired bot keeps its desk pointer for bots_list readers.
+      const current = store.owner(threadId);
+      const owner = current ? store.get(current) : null;
+      if (owner && retiredDeskRefusal(owner, threadId)) refuseRetired(owner);
       const botId = store.unbind(threadId); if (botId) publish(); return { ok: true as const, botId };
     }),
     conversation_assign: ({ botId, threadId, placeFirst }) => serial("registry", () => serial(botId, async () => {

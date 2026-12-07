@@ -377,7 +377,10 @@ the bot and the date it retired:
   actions), `conversation_fork`, and `conversation_assign` (assigning or dropping
   a chat on it);
 - desk replacement and desk model switching: `bb bots desk` and `desk_replace`.
-  `bb bots desk --all` skips retired bots.
+  `bb bots desk --all` skips retired bots;
+- any settings write that changes `desk` or `deskOverride`: `state_apply`,
+  `bot_update_state`, `state_update` and the editor. Other settings stay editable;
+- moving its desk with `main_set`, or unassigning the desk.
 
 New conversations in a project it owns stay unassigned in Chats instead of
 defaulting to it; ownership and membership are unchanged. A native BB fork, or a

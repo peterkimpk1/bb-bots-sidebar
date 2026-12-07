@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, parse } from "node:path";
 import { z } from "zod";
 import { stateFileSchema, type BotMetadata, type BotStateFile } from "../contract";
 import { validateMemory } from "./memory-limit";
+import { refuseRetiredDeskSettings } from "./retirement";
 import { nextTimestamp, type BotStore, type LegacyBotStateSource } from "./bot-store";
 
 export class BotStateConflictError extends Error {
@@ -28,6 +29,7 @@ export function applyState(bot: BotMetadata, file: StoredStateFile, content: str
   if (file === "AGENTS.md") return { ...bot, agents: content };
   if (file === "MEMORY.md") return { ...bot, memory: content };
   const next = { ...bot, settings: settingsSchema.parse(JSON.parse(content)) };
+  if (!legacyImport) refuseRetiredDeskSettings(bot, bot.settings, next.settings);
   if (stateContent(next, file).length > 16384) throw new Error(`${file} is too large`);
   return next;
 }

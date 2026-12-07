@@ -35,7 +35,8 @@ The runtime plugin ID is `bots-sidebar`; its CLI is `bb bots`.
   override. The desk running the command is skipped.
 - A retired bot (`retiredAt` set in `bb bots list --json`) keeps its
   conversations. Its desk refuses every message, and it refuses `--spawn`, new
-  conversations and `bb bots desk`; `desk --all` skips it. Replies to its other
+  conversations, `bb bots desk` and edits to its `desk` or `deskOverride`
+  settings; `desk --all` skips it. Replies to its other
   live conversations (`--thread`, `bb thread tell`) still arrive. Do not route
   new work to it. Only when the user asks, `bb bots retire '<bot>'` or
   `bb bots unretire '<bot>'` changes the state; repeating either is a no-op.

@@ -253,7 +253,8 @@ or reintroduce hover toolbars when making unrelated changes.
   Desk models live in settings.json (`desk`, dated `deskOverride`); a permanent choice clears the override.
 - Retirement (`retiredAt`, `retirement_set`, `bb bots retire|unretire`) only refuses new work:
   any message into the desk (`mainThreadId`, native dispatch included), conversation
-  create/fork/assign, project-owner default routing, and desk replacement or desk model changes.
+  create/fork/assign, project-owner default routing, desk replacement, `main_set`, unassigning the
+  desk, and any settings write that changes `desk` or `deskOverride` (guarded in `applyState`).
   Never refuse messages into its other existing conversations: live children wait on gate wakes and
   replies, and refusing them orphans the work. A fork or child created after retirement stays plain
   (configuration, routing and tool resolution all skip the retired bot) and is recorded in

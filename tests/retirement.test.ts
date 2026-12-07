@@ -283,6 +283,54 @@ describe("a retired bot refuses new work", () => {
     expect(host.threads.get("Atlas-desk")!.archivedAt).toBeNull();
   });
 
+  it("refuses settings writes that change its desk keys, at every settings boundary, and allows other edits", async () => {
+    const { host, atlas, retire, call } = await setup();
+    await call("state_apply", { botId: atlas.id, change: { target: "settings", action: "set", values: { desk: SOL, theme: "dark" } } });
+    const { retiredAt } = await retire(atlas.id);
+    const settings = () => host.store.require(atlas.id).settings;
+    const tool = (change: unknown) => host.harness.behavior.callAgentTool("bot_update_state", change, { threadId: "Atlas-desk", projectId: "project" });
+    const document = async (content: Record<string, unknown>) => {
+      const { sha256 } = await call("state_read", { botId: atlas.id, file: "settings.json" }) as { sha256: string };
+      return call("state_update", { botId: atlas.id, file: "settings.json", content: `${JSON.stringify(content, null, 2)}\n`, expectedSha256: sha256 });
+    };
+    const editor = (next: Record<string, unknown>) => {
+      const current = host.store.require(atlas.id);
+      return call("bot_update", { botId: atlas.id, name: current.name, role: current.role, avatar: current.avatar, sectionId: null, linkedProjectIds: current.linkedProjectIds, soul: current.soul, settings: next, expectedUpdatedAt: current.updatedAt, expectedStateHashes: current.stateHashes });
+    };
+    const override = { ...SOL, model: "gpt-6.1-mini", until: new Date(Date.now() + 3600_000).toISOString() };
+    const writes = [
+      () => call("state_apply", { botId: atlas.id, change: { target: "settings", action: "set", values: { desk: { ...SOL, reasoningLevel: "low" } } } }),
+      () => call("state_apply", { botId: atlas.id, change: { target: "settings", action: "set", values: { deskOverride: override } } }),
+      () => call("state_apply", { botId: atlas.id, change: { target: "settings", action: "unset", keys: ["desk"] } }),
+      () => tool({ target: "settings", action: "set", values: { deskOverride: override } }),
+      () => tool({ target: "settings", action: "unset", keys: ["desk"] }),
+      () => document({ theme: "dark" }),
+      () => document({ desk: SOL, deskOverride: override, theme: "dark" }),
+      () => editor({ desk: { ...SOL, model: "other" }, theme: "dark" }),
+    ];
+    for (const write of writes) await expect(write()).rejects.toThrow(refusal(atlas, retiredAt!));
+    expect(settings()).toEqual({ desk: SOL, theme: "dark" });
+    // Other keys stay editable, and rewriting the same desk in another key order is not a change.
+    const reordered = { reasoningLevel: SOL.reasoningLevel, model: SOL.model, providerId: SOL.providerId };
+    await call("state_apply", { botId: atlas.id, change: { target: "settings", action: "set", values: { theme: "light" } } });
+    await tool({ target: "settings", action: "set", values: { density: "compact" } });
+    await document({ theme: "light", density: "compact", desk: reordered, note: "kept" });
+    await editor({ desk: reordered, theme: "light", note: "edited" });
+    expect(settings()).toEqual({ desk: reordered, theme: "light", note: "edited" });
+    expect(host.store.require(atlas.id).retiredAt).toBe(retiredAt);
+  });
+
+  it("refuses moving or unassigning its desk, and lets its other conversations go", async () => {
+    const { host, atlas, retire, call } = await setup();
+    host.store.bind("Atlas-child", atlas.id);
+    const { retiredAt } = await retire(atlas.id);
+    await expect(call("main_set", { botId: atlas.id, threadId: "Atlas-child" })).rejects.toThrow(refusal(atlas, retiredAt!));
+    await expect(call("conversation_unassign", { threadId: "Atlas-desk" })).rejects.toThrow(refusal(atlas, retiredAt!));
+    expect(host.store.require(atlas.id).mainThreadId).toBe("Atlas-desk");
+    expect(host.store.owner("Atlas-desk")).toBe(atlas.id);
+    expect(await call("conversation_unassign", { threadId: "Atlas-child" })).toEqual({ ok: true, botId: atlas.id });
+  });
+
   it("refuses bb bots desk by name, and desk --all skips it", async () => {
     const { host, atlas, beryl, retire, run } = await setup();
     const { retiredAt } = await retire(atlas.id);
