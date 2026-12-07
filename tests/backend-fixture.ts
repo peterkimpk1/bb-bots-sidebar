@@ -81,9 +81,10 @@ export async function backend(initialProjects: Project[] = [project()]) {
       // Mirrors BB: archiving a thread archives its descendants.
       archive: async ({ threadId }) => {
         events.push(`archive:${threadId}`);
-        const archive = (id: string) => { const found = threads.get(id); if (!found) return; threads.set(id, { ...found, archivedAt: Date.now() }); for (const child of [...threads.values()].filter((t) => t.parentThreadId === id && !t.archivedAt)) archive(child.id); };
+        const archivedThreadIds: string[] = [];
+        const archive = (id: string) => { const found = threads.get(id); if (!found) return; archivedThreadIds.push(id); threads.set(id, { ...found, archivedAt: Date.now() }); for (const child of [...threads.values()].filter((t) => t.parentThreadId === id && !t.archivedAt)) archive(child.id); };
         if (!threads.has(threadId)) throw new Error("Thread missing");
-        archive(threadId); return threads.get(threadId)!;
+        archive(threadId); return { ok: true, archivedThreadIds };
       },
     },
   } });

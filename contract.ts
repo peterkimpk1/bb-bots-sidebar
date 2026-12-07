@@ -1,6 +1,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { AVATAR_EXPRESSION_IDS, AVATAR_MOTION_IDS, AVATAR_SHAPE_IDS } from "./lib/appearance";
+import { OWNER_BATCH_SIZE } from "./lib/thread-ownership";
 import { newThreadRequestSchema } from "./lib/new-thread-request";
 import { launchPresetSchema } from "./lib/launch-preset";
 import { deskModelInputSchema } from "./lib/desk";
@@ -120,6 +121,7 @@ export const deskStatusSchema = z.object({
 export type DeskStatusEntry = z.infer<typeof deskStatusSchema>;
 
 export const rpcContract = defineRpcContract({
+  conversation_owners: { input: z.object({ threadIds: z.array(id).min(1).max(OWNER_BATCH_SIZE) }).strict(), output: z.object({ owners: z.array(z.object({ threadId: id, botId: id.nullable() }).strict()).max(OWNER_BATCH_SIZE) }).strict() },
   bots_list: { input: z.null(), output: z.object({ bots: z.array(listedBotSchema), hosts: z.array(hostSchema), sections: z.array(sectionSchema), projects: z.array(projectSchema), threadBindings: z.array(z.object({ threadId: id, botId: id }).strict()), warnings: z.array(z.string()), personalProjectId: id, projectOwners: z.array(projectOwnerSchema).optional() }).strict() },
   project_browse: { input: projectBrowseInputSchema, output: projectBrowseOutputSchema },
   project_create: { input: projectCreateInputSchema, output: projectSchema },

@@ -2,14 +2,14 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { BotMetadata } from "../contract";
 import type { BotStore } from "./bot-store";
 import { conversationRoots, orderConversations } from "./conversation-order";
-import { threadOwnership, type OwnershipThread } from "./thread-ownership";
+import { loadThreadOwner, type OwnershipThread } from "./thread-ownership";
 
 type ListedThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
 
-export async function liveThreads(bb: BbPluginApi, includeHidden: boolean) {
+export async function liveThreads(bb: BbPluginApi, includeHidden: boolean, parentThreadId?: string) {
   const rows: ListedThread[] = [];
   for (let offset = 0; ; offset += 100) {
-    const page = await bb.sdk.threads.list({ archived: false, includeHidden, offset, limit: 100 });
+    const page = await bb.sdk.threads.list({ archived: false, includeHidden, offset, limit: 100, ...(parentThreadId ? { parentThreadId } : {}) });
     rows.push(...page.filter(row => !row.archivedAt && !row.deletedAt));
     if (page.length < 100) return rows;
   }
@@ -22,14 +22,12 @@ export async function listedOwners(bb: BbPluginApi, store: BotStore, threads: re
   const direct = new Map(store.bindings().map(row => [row.threadId, row.botId]));
   const owners = new Map<string, string>();
   for (const thread of threads) {
-    let result = threadOwnership(thread.id, id => direct.get(id), id => rows.get(id));
-    while ("missing" in result) {
-      const ancestor = await bb.sdk.threads.get({ threadId: result.missing });
-      rows.set(ancestor.id, ancestor);
+    const botId = await loadThreadOwner(thread.id, id => direct.get(id), rows, async id => {
+      const ancestor = await bb.sdk.threads.get({ threadId: id });
       observe?.(ancestor);
-      result = threadOwnership(thread.id, id => direct.get(id), id => rows.get(id));
-    }
-    if (result.botId) owners.set(thread.id, result.botId);
+      return ancestor;
+    });
+    if (botId) owners.set(thread.id, botId);
   }
   return owners;
 }

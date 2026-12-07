@@ -534,3 +534,183 @@ it("refuses plugin nesting that would give an unbound fork to its retired source
   await expect(call("conversation_nest", { threadId: "fork", parentThreadId: "parent" })).rejects.toThrow(/retired/);
   expect(host.threads.get("fork")!.parentThreadId).toBe("Beryl-desk");
 });
+
+describe("native ancestry changes during plugin operations", () => {
+  it("restores the previous parent if the nest destination moves to a retired branch during update", async () => {
+    const { host, atlas, retire, call } = await setup();
+    const { retiredAt } = await retire(atlas.id);
+    for (const [id, parentThreadId] of [["destination", "Beryl-desk"], ["chat", "previous"], ["previous", null]] as const) {
+      host.threads.set(id, makeThreadResponse({ id, parentThreadId, projectId: "project" }));
+    }
+    host.harness.inspection.sdk.stub("threads.update", async ({ threadId, parentThreadId }) => {
+      if (parentThreadId === "destination") host.threads.set("destination", { ...host.threads.get("destination")!, parentThreadId: "Atlas-child" });
+      const updated = { ...host.threads.get(threadId)!, parentThreadId };
+      host.threads.set(threadId, updated);
+      return updated;
+    });
+    await expect(call("conversation_nest", { threadId: "chat", parentThreadId: "destination" })).rejects.toThrow(refusal(atlas, retiredAt!));
+    expect(host.threads.get("chat")!.parentThreadId).toBe("previous");
+    expect(host.store.owner("chat")).toBeNull();
+  });
+
+  it("rechecks an assignment after project discovery before binding or joining", async () => {
+    const { host, atlas, beryl, retire, call } = await setup();
+    await retire(atlas.id);
+    host.threads.set("chat", makeThreadResponse({ id: "chat", projectId: "other" }));
+    await call("bots_list", null);
+    host.harness.inspection.sdk.stub("projects.list", async () => {
+      host.threads.set("chat", { ...host.threads.get("chat")!, parentThreadId: "Atlas-desk" });
+      return host.projects;
+    });
+    await expect(call("conversation_assign", { botId: beryl.id, threadId: "chat" })).rejects.toThrow(/another bot|retired/);
+    expect(host.store.owner("chat")).toBeNull();
+    expect(host.store.require(beryl.id).linkedProjectIds).not.toContain("other");
+  });
+
+  it("does not bind or prompt a fork if its inherited source moves to a retired bot during fork", async () => {
+    const { host, atlas, beryl, retire, call, send } = await setup();
+    await retire(atlas.id);
+    const source = makeThreadResponse({ id: "source", parentThreadId: "Beryl-desk", projectId: "project", environmentId: "env" });
+    host.threads.set(source.id, source);
+    host.harness.inspection.sdk.stub("threads.fork", async () => {
+      host.threads.set(source.id, { ...source, parentThreadId: "Atlas-child" });
+      const fork = makeThreadResponse({ id: "fork", sourceThreadId: source.id, projectId: "project" });
+      host.threads.set(fork.id, fork);
+      return fork;
+    });
+    await expect(call("conversation_fork", { botId: beryl.id, sourceThreadId: source.id, request: { ...request(), environment: { type: "reuse", environmentId: "env" } } })).rejects.toThrow(/retired/);
+    expect(host.harness.inspection.sdk.callsTo("threads.fork")[0]![0]).not.toHaveProperty("input");
+    expect(send).not.toHaveBeenCalled();
+    expect(host.store.owner("fork")).toBeNull();
+  });
+
+  it("detaches a new handoff when its sender moves to a retired branch during spawn", async () => {
+    const { host, atlas, beryl, retire, run } = await setup();
+    await retire(atlas.id);
+    host.threads.set("sender", makeThreadResponse({ id: "sender", projectId: "project" }));
+    const set = host.threads.set.bind(host.threads);
+    vi.spyOn(host.threads, "set").mockImplementation((id, row) => {
+      if (row.parentThreadId === "sender") set("sender", { ...host.threads.get("sender")!, parentThreadId: "Atlas-child" });
+      return set(id, row);
+    });
+    const result = await run(["message", beryl.id, "--spawn", "Continue"], { threadId: "sender" });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toMatch(/retired/);
+    const spawned = [...host.threads.values()].find(row => row.originPluginId === host.bb.pluginId)!;
+    expect(spawned.parentThreadId).toBeNull();
+    expect(host.store.owner(spawned.id)).toBe(beryl.id);
+    expect(host.store.require(beryl.id).threadOrder).toEqual(["Beryl-desk", spawned.id]);
+  });
+
+  it("restores a desk whose inherited owner changes inside the archive", async () => {
+    const { host, atlas, beryl, retire, call } = await setup();
+    await retire(atlas.id);
+    host.threads.set("source", makeThreadResponse({ id: "source", parentThreadId: "Beryl-desk", archivedAt: 3 }));
+    host.threads.set("desk", makeThreadResponse({ id: "desk", sourceThreadId: "source", projectId: "project" }));
+    host.store.save({ ...host.store.require(beryl.id), threadOrder: ["desk"] });
+    host.harness.inspection.sdk.stub("threads.archive", async ({ threadId }) => {
+      host.threads.set("source", { ...host.threads.get("source")!, parentThreadId: "Atlas-child" });
+      host.threads.set(threadId, { ...host.threads.get(threadId)!, archivedAt: 4 });
+      return { ok: true, archivedThreadIds: [threadId] };
+    });
+    host.harness.inspection.sdk.stub("threads.unarchive", async ({ threadId }) => {
+      host.threads.set(threadId, { ...host.threads.get(threadId)!, archivedAt: null });
+      return host.threads.get(threadId)!;
+    });
+    const result = await call("desk_replace", { botIds: [beryl.id] });
+    expect(result).toMatchObject({ results: [{ oldDeskId: "desk", error: expect.stringMatching(/retired/) }] });
+    expect(host.threads.get("desk")!.archivedAt).toBeNull();
+    expect(host.store.owner("desk")).toBeNull();
+  });
+});
+
+it("resolves hidden ancestors in bounded read-only batches, including retired and plain owners", async () => {
+  const { host, atlas, retire, call } = await setup();
+  await retire(atlas.id);
+  host.threads.set("archived", makeThreadResponse({ id: "archived", parentThreadId: "Atlas-desk", archivedAt: 3 }));
+  for (const id of ["fork", "sibling"]) host.threads.set(id, makeThreadResponse({ id, sourceThreadId: "archived" }));
+  host.threads.set("plain", makeThreadResponse({ id: "plain" }));
+  const before = host.store.bindings();
+  expect(await call("conversation_owners", { threadIds: ["fork", "sibling", "plain"] })).toEqual({ owners: [
+    { threadId: "fork", botId: atlas.id }, { threadId: "sibling", botId: atlas.id }, { threadId: "plain", botId: null },
+  ] });
+  expect(host.harness.inspection.sdk.callsTo("threads.get").filter(([arg]) => (arg as { threadId: string }).threadId === "archived")).toHaveLength(1);
+  await expect(call("conversation_owners", { threadIds: Array.from({ length: 65 }, (_, i) => String(i)) })).rejects.toThrow();
+  expect(host.store.bindings()).toEqual(before);
+});
+
+it("binds a fork with stable ancestry before delivering its original composer input", async () => {
+  const { host, atlas, call } = await setup();
+  const source = { ...host.threads.get("Atlas-child")!, environmentId: "env" };
+  host.threads.set(source.id, source);
+  const fork = makeThreadResponse({ id: "new-fork", sourceThreadId: source.id, projectId: "project" });
+  host.harness.inspection.sdk.stub("threads.fork", async () => { host.threads.set(fork.id, fork); return fork; });
+  const delivery = vi.fn(async () => {
+    expect(host.store.owner(fork.id)).toBe(atlas.id);
+    return { ok: true, delivery: "sent" };
+  });
+  host.harness.inspection.sdk.stub("threads.send", delivery);
+  const input = request().input;
+  expect(await call("conversation_fork", { botId: atlas.id, sourceThreadId: source.id, request: { ...request(), environment: { type: "reuse", environmentId: "env" } } })).toEqual({ threadId: fork.id });
+  expect(delivery).toHaveBeenCalledWith(expect.objectContaining({ threadId: fork.id, input }));
+});
+
+it("checks inherited ownership at the main pointer write after inspecting archive state", async () => {
+  const { host, atlas, beryl, retire, call } = await setup();
+  await retire(atlas.id);
+  const row = makeThreadResponse({ id: "candidate", parentThreadId: "Beryl-desk", projectId: "project" });
+  host.threads.set(row.id, row);
+  host.harness.inspection.sdk.stub("threads.get", async ({ threadId }) => {
+    const snapshot = host.threads.get(threadId)!;
+    if (threadId === row.id) host.threads.set(row.id, { ...row, parentThreadId: "Atlas-child" });
+    return snapshot;
+  });
+  await expect(call("main_set", { botId: beryl.id, threadId: row.id })).rejects.toThrow(/does not belong|retired/);
+  expect(host.store.require(beryl.id).mainThreadId).toBe("Beryl-desk");
+});
+
+it("leaves a child in its new native location when it moves during desk replacement", async () => {
+  const { host, atlas, beryl, retire, call } = await setup();
+  await retire(atlas.id);
+  host.threads.set("worker", makeThreadResponse({ id: "worker", projectId: "project", parentThreadId: "Beryl-desk" }));
+  const set = host.threads.set.bind(host.threads);
+  vi.spyOn(host.threads, "set").mockImplementation((id, row) => {
+    if (row.originPluginId === host.bb.pluginId) set("worker", { ...host.threads.get("worker")!, parentThreadId: "Atlas-child" });
+    return set(id, row);
+  });
+  const result = await call("desk_replace", { botIds: [beryl.id] });
+  expect(result).toMatchObject({ results: [{ moved: [] }] });
+  expect(host.threads.get("worker")).toMatchObject({ parentThreadId: "Atlas-child", archivedAt: null });
+});
+
+it("restores a live child that arrives inside a cascading desk archive", async () => {
+  const { host, beryl, call } = await setup();
+  const newcomer = makeThreadResponse({ id: "late-child", projectId: "project", parentThreadId: "Beryl-desk" });
+  host.harness.inspection.sdk.stub("threads.archive", async ({ threadId }) => {
+    host.threads.set(threadId, { ...host.threads.get(threadId)!, archivedAt: 5 });
+    host.threads.set(newcomer.id, { ...newcomer, archivedAt: 5 });
+    return { ok: true, archivedThreadIds: [threadId, newcomer.id] };
+  });
+  host.harness.inspection.sdk.stub("threads.unarchive", async ({ threadId }) => {
+    host.threads.set(threadId, { ...host.threads.get(threadId)!, archivedAt: null });
+    return host.threads.get(threadId)!;
+  });
+  expect(await call("desk_replace", { botIds: [beryl.id] })).toMatchObject({ results: [{ error: expect.any(String) }] });
+  expect(host.threads.get(newcomer.id)!.archivedAt).toBeNull();
+  expect(host.threads.get("Beryl-desk")!.archivedAt).toBeNull();
+});
+
+it("withholds the first fork input if the new fork itself lands under a retired parent", async () => {
+  const { host, atlas, beryl, call, retire, send } = await setup();
+  await retire(atlas.id);
+  const source = { ...host.threads.get("Beryl-desk")!, environmentId: "env" };
+  host.threads.set(source.id, source);
+  host.harness.inspection.sdk.stub("threads.fork", async () => {
+    const fork = makeThreadResponse({ id: "fork", projectId: "project", sourceThreadId: source.id, parentThreadId: "Atlas-desk" });
+    host.threads.set(fork.id, fork);
+    return fork;
+  });
+  await expect(call("conversation_fork", { botId: beryl.id, sourceThreadId: source.id, request: { ...request(), environment: { type: "reuse", environmentId: "env" } } })).rejects.toThrow(/retired/);
+  expect(host.store.owner("fork")).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+});

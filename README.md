@@ -343,6 +343,19 @@ ID wherever their environment held the old one. Any automation that cannot be
 retargeted is listed in the result. Bots are processed one at a time, and the
 conversation running the command is never replaced.
 
+BB parent updates are unconditional. If a native move places a nest destination
+under a retired bot during the update, Bots Sidebar restores the previous
+parent and reports the refusal. A handoff that already started keeps its
+recipient identity and continues unnested. A fork starts idle. Its composer
+input is delivered after its source and destination pass the ownership checks.
+A refused fork stays idle and the error includes its ID.
+
+Desk replacement rechecks the old desk and its live children before archive.
+If the old desk changes owner during archive or BB reports a newly archived
+child, the plugin requests restoration of the IDs in BB’s archive receipt and
+reports the interrupted replacement. The result includes the new desk ID and
+any children already transferred. The saved desk pointer changes on success.
+
 The desk model is stored in the bot's `settings.json`: `desk` is
 `{providerId, model, reasoningLevel, serviceTier?}`, and `deskOverride` is the
 same plus `until` (an ISO time). The effective desk model is an active
@@ -389,8 +402,27 @@ through automatic project routing.
 The `bots_list` RPC includes every bot, its saved `mainThreadId`, its thread
 order, and `retiredAt` (ISO time or null). Its `threadBindings` entries are
 `{threadId, botId}`. Readers can follow the parent and fork links supplied by BB
-to resolve inherited ownership. The CLI listing and desk status use the first
-visible ordered root for an active bot. For a retired bot both report the saved
+to resolve inherited ownership. If that walk reaches a thread outside the
+sidebar snapshot, call
+`conversation_owners` with `{"threadIds":["visible-fork"]}`. The read-only
+response is `{"owners":[{"threadId":"visible-fork","botId":"bot_example"}]}`.
+It contains one pair per distinct requested ID in input order. A bot ID can
+identify a retired bot. A null owner means the server resolved the conversation
+as unassigned. An unreadable ancestor or exceeded lookup limit fails the batch.
+Each call accepts 1–64 IDs and reads at most 4,096 distinct thread rows,
+including archived ancestors. Rows are shared within a batch. The lookup
+creates no bindings or project memberships.
+
+The sidebar requests only visible conversations with incomplete ancestry.
+It caches each answer, including null, for the current thread and missing
+ancestor. A changed link drops the affected answer. Refreshing `bots_list`
+on `project-bots-changed` or reconnect invalidates the cache, including
+changes to off-screen ancestors. Until an answer arrives, the sidebar leaves
+the conversation out of Chats and its assignment actions. Failed lookups offer
+a retry.
+
+The CLI listing and desk status use the first visible ordered root for an
+active bot. For a retired bot both report the saved
 desk ID, even if its conversation is archived, or null if it has no saved desk.
 
 Retiring a legacy bot finishes its one-time state import under the bot’s lock

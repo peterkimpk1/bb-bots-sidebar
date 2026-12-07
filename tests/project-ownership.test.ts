@@ -267,3 +267,22 @@ it("placeFirst on a bot's own conversation moves it to the top of the order", as
   await host.harness.behavior.callRpc("conversation_assign", { botId: bot.id, threadId: "two", placeFirst: true });
   expect(host.store.require(bot.id).threadOrder).toEqual(["two", "one"]);
 });
+
+it("rechecks native ancestry after project discovery and joins the child's current bot", async () => {
+  const host = await setup();
+  const previous = await host.create("Previous", []);
+  const current = await host.create("Current", []);
+  await host.harness.behavior.callRpc("retirement_set", { botId: current.id, retired: true });
+  host.store.bind("previous-desk", previous.id);
+  host.store.bind("current-desk", current.id);
+  const parent = fresh(host, "parent", { parentThreadId: "previous-desk" });
+  const child = fresh(host, "child", { parentThreadId: parent.id });
+  host.harness.inspection.sdk.stub("projects.list", async () => {
+    host.threads.set(parent.id, { ...parent, parentThreadId: "current-desk" });
+    return host.projects;
+  });
+  expect(await dispatch(host, child)).toEqual({ action: "proceed" });
+  expect(host.store.owner(child.id)).toBe(current.id);
+  expect(host.store.require(current.id).linkedProjectIds).toEqual(["project"]);
+  expect(host.store.require(previous.id).linkedProjectIds).toEqual([]);
+});
