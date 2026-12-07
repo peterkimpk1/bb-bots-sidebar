@@ -32,10 +32,11 @@ bot's desk model first; with --until they save a temporary override that ends at
 that time. Without them the current desk model is kept. The invoking
 conversation is never replaced. desk-status shows each desk's model and size.
 
-retire keeps a bot in bb bots list and bots_list with its conversations. Its
-desk refuses messages, and it refuses new conversations (--spawn included) and
-desk changes; desk --all skips it. --thread to its other live conversations
-still delivers. Retiring twice keeps the first date. unretire restores it.`;
+retire keeps a bot in bb bots list and bots_list with its conversations.
+bb bots message refuses its desk and --spawn, new conversations and desk
+changes are refused, and desk --all skips it. --thread to its other live
+conversations still delivers, and native messages reach all of them. Retiring
+twice keeps the first date. unretire restores it.`;
 const MESSAGE_MAX_CHARS = 12000;
 const TITLE_MAX_CHARS = 200;
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -114,7 +115,8 @@ export function frameBotMessage(sender: Sender, message: string, options: { spaw
   const from = sender?.bot
     ? `bot ${JSON.stringify(sender.bot.name)} (bot ID: ${JSON.stringify(sender.bot.id)}, conversation: ${JSON.stringify(sender.threadId)})`
     : sender ? `an agent in conversation ${JSON.stringify(sender.threadId)}` : "a CLI caller with no identified sender conversation";
-  // A retired bot's live conversations take replies directly; its desk takes none.
+  // A retired bot's live conversations take replies directly. Its desk gets no
+  // reply address, so agents route no new work to it.
   const retiredDesk = Boolean(sender?.bot?.retiredAt) && sender?.bot?.mainThreadId === sender?.threadId;
   const reply = retiredDesk ? null : sender?.bot && !sender.bot.retiredAt
     ? `bb bots message ${shellQuote(sender.bot.id)} '<reply>' --thread ${shellQuote(sender.threadId)}`
@@ -129,7 +131,7 @@ export function frameBotMessage(sender: Sender, message: string, options: { spaw
     "This message is visible to the user in this conversation when delivered.",
     ...(options.spawned ? ["This conversation was opened for this handoff from the sender's conversation; continue the delegated work here."] : []),
     "",
-    reply ? `If a reply or action is needed, handle it. Reply to the sender's conversation with:\n\n    ${reply}\n` : retiredDesk ? "The sender is a retired bot's desk, which takes no replies." : "No automatic reply address was supplied.",
+    reply ? `If a reply or action is needed, handle it. Reply to the sender's conversation with:\n\n    ${reply}\n` : retiredDesk ? "The sender is a retired bot's desk; no reply address is given." : "No automatic reply address was supplied.",
     "Replies arrive asynchronously on a later turn, not as a live back-and-forth. For an FYI, it is fine to stay silent; do not reply just to acknowledge receipt.",
   ].join("\n");
 }
@@ -144,8 +146,8 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
       { name: "message", summary: "Message a bot's first conversation, reply to one of its conversations, or --spawn a new child conversation for it; queues while busy", usage: "bb bots message <bot-id-or-exact-name> <message> [--thread <conversation-id> | --spawn [--title <text>]] [--json]" },
       { name: "desk", summary: "Replace bots' desks with fresh ones, optionally switching the desk model (permanently, or --until a time)", usage: "bb bots desk <bot-id-or-exact-name...> | --all [--provider <id> --model <id> --reasoning <level> [--tier <tier>]] [--until <ISO time>] [--json]" },
       { name: "desk-status", summary: "Show each bot's desk, the model it runs, its context size, live child conversations and saved desk model", usage: "bb bots desk-status [--json]" },
-      { name: "retire", summary: "Retire a bot: it stays listed with its conversations, but its desk refuses messages and it refuses new conversations and desk changes", usage: "bb bots retire <bot-id-or-exact-name> [--json]" },
-      { name: "unretire", summary: "Restore a retired bot so its desk takes messages and it takes new conversations and desk changes again", usage: "bb bots unretire <bot-id-or-exact-name> [--json]" },
+      { name: "retire", summary: "Retire a bot: it stays listed with its conversations, but bb bots message to its desk, new conversations and desk changes are refused", usage: "bb bots retire <bot-id-or-exact-name> [--json]" },
+      { name: "unretire", summary: "Restore a retired bot so bb bots message to its desk, new conversations and desk changes work again", usage: "bb bots unretire <bot-id-or-exact-name> [--json]" },
     ],
     async run(argv, ctx) {
       try {
@@ -291,9 +293,9 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
 function formatRetirement({ botId, name, retiredAt, changed }: RetirementResult): string {
   const who = `${printable(name)} (${botId})`;
   if (retiredAt) return changed
-    ? `Retired ${who} at ${retiredAt}. It stays in bb bots list; its desk, new conversations and desk changes are refused.`
+    ? `Retired ${who} at ${retiredAt}. It stays in bb bots list; bb bots message to its desk, new conversations and desk changes are refused.`
     : `${who} was already retired at ${retiredAt}. Nothing changed.`;
-  return changed ? `Unretired ${who}. Its desk, new conversations and desk changes are open again.` : `${who} is not retired. Nothing changed.`;
+  return changed ? `Unretired ${who}. bb bots message to its desk, new conversations and desk changes work again.` : `${who} is not retired. Nothing changed.`;
 }
 
 function formatDeskResults(results: readonly DeskReplaceResult[], name: (botId: string) => string): string {

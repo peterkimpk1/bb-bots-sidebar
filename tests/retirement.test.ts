@@ -110,20 +110,30 @@ describe("a retired bot refuses new work", () => {
     expect(send).toHaveBeenCalledOnce();
   });
 
-  it("rejects native dispatch into its desk only, so gate wakes and replies reach its live conversations", async () => {
+  it("lets every native dispatch into its desk and its live conversations proceed", async () => {
     const { host, atlas, retire } = await setup();
     host.store.bind("Atlas-child", atlas.id);
-    const dispatch = (threadId: string, originPluginId: string | null = null) => host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({
-      thread: host.threads.get(threadId)!, project: { id: "project" }, input: { blocks: [], text: "wake" }, originPluginId, origin: originPluginId ? "plugin" : "app",
-    }));
-    const { retiredAt } = await retire(atlas.id);
-    for (const origin of [null, "automations"]) {
-      expect(await dispatch("Atlas-desk", origin)).toEqual({ action: "reject", message: expect.stringMatching(refusal(atlas, retiredAt!)) });
-      expect(await dispatch("Atlas-child", origin)).toEqual({ action: "proceed" });
+    host.threads.set("Unrelated", makeThreadResponse({ id: "Unrelated", projectId: "project", createdAt: 3 }));
+    await retire(atlas.id);
+    // A user typing, a system notice with no sender (a child's report or a
+    // retry), an automation, and an agent's bb thread tell, joining or starting.
+    const senders = [
+      { initiator: "user", senderThreadId: null, origin: "app", originPluginId: null },
+      { initiator: "system", senderThreadId: null, origin: null, originPluginId: null },
+      { initiator: "user", senderThreadId: null, origin: "plugin", originPluginId: "automations" },
+      { initiator: "agent", senderThreadId: "Atlas-child", origin: "cli", originPluginId: null },
+      { initiator: "agent", senderThreadId: "Unrelated", origin: "cli", originPluginId: null },
+    ] as const;
+    for (const threadId of ["Atlas-desk", "Atlas-child"]) {
+      for (const sender of senders) {
+        for (const attempt of ["start-turn", "join-turn"] as const) {
+          const decision = await host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({
+            thread: host.threads.get(threadId)!, project: { id: "project" }, input: { blocks: [], text: "report" }, attempt, ...sender,
+          }));
+          expect(decision).toEqual({ action: "proceed" });
+        }
+      }
     }
-    expect(await dispatch("Beryl-desk")).toEqual({ action: "proceed" });
-    await retire(atlas.id, false);
-    expect(await dispatch("Atlas-desk")).toEqual({ action: "proceed" });
   });
 
   it("refuses bb bots message --spawn without creating a conversation", async () => {
@@ -353,7 +363,7 @@ describe("a retired bot refuses new work", () => {
     expect(fromChild).toContain("bb thread tell 'Atlas-child' '<reply>' --mode queue");
     expect(fromChild).not.toContain(`bb bots message '${atlas.id}'`);
     const fromDesk = frameBotMessage({ threadId: "Atlas-desk", bot: retiredBot }, "Last word");
-    expect(fromDesk).toContain("retired bot's desk, which takes no replies");
+    expect(fromDesk).toContain("retired bot's desk; no reply address is given");
     expect(fromDesk).not.toMatch(/bb thread tell|bb bots message/);
   });
 });
@@ -454,7 +464,8 @@ describe("@ mentions", () => {
     const [item] = await provider.search({ trigger: "@", query: "Atlas", projectId: null, threadId: null });
     expect(item).toMatchObject({ id: atlas.id, subtitle: expect.stringMatching(/^Retired · /) });
     const resolved = JSON.stringify(await provider.resolve(atlas.id));
-    expect(resolved).toContain("Its desk takes no messages and it takes no new conversations");
+    expect(resolved).toContain("retired on");
+    expect(resolved).toContain("It takes no new work; do not delegate to it.");
     expect(resolved).not.toContain("bb bots message");
   });
 });

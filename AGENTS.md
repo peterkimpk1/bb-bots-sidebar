@@ -251,12 +251,13 @@ or reintroduce hover toolbars when making unrelated changes.
   token, places it first, and retargets automations through the `automations` plugin RPC.
   Never replace the caller's own conversation (`skipThreadId`); process bots one at a time.
   Desk models live in settings.json (`desk`, dated `deskOverride`); a permanent choice clears the override.
-- Retirement (`retiredAt`, `retirement_set`, `bb bots retire|unretire`) only refuses new work:
-  any message into the desk (`mainThreadId`, native dispatch included), conversation
+- Retirement (`retiredAt`, `retirement_set`, `bb bots retire|unretire`) only refuses new work on
+  the plugin's own paths: `bb bots message` to the desk (`mainThreadId`) and `--spawn`, conversation
   create/fork/assign, project-owner default routing, desk replacement, `main_set`, unassigning the
   desk, and any settings write that changes `desk` or `deskOverride` (guarded in `applyState`).
-  Never refuse messages into its other existing conversations: live children wait on gate wakes and
-  replies, and refusing them orphans the work. A fork or child created after retirement stays plain
+  Never refuse native dispatch (`message.dispatch`) into any of its conversations, desk included:
+  live children wait on gate wakes and replies, and children report to the desk. The bb-bots
+  rollout pauses a retired bot's check-ins; this plugin does not block automations. A fork or child created after retirement stays plain
   (configuration, routing and tool resolution all skip the retired bot) and is recorded in
   `bot_thread_exclusions`, which outlives an unretire. Never rebind or unbind existing threads. A retired bot stays in `bots_list` with its main pointer and bindings, because
   Factory metrics, Factory pages and the bb-bots child archiver read desks from it. Never drop it

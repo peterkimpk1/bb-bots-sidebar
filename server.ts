@@ -18,7 +18,7 @@ import { ownedConversationProjectId } from "./lib/worktree-launch";
 import { BOT_GUIDANCE, botInstructions } from "./lib/bot-instructions";
 import { MEMORY_MAX_CHARS, validateMemory } from "./lib/memory-limit";
 import { createDeskService } from "./lib/desk-service";
-import { refuseRetired, retiredDeskRefusal } from "./lib/retirement";
+import { refuseRetired } from "./lib/retirement";
 export { rpcContract, avatarSchema } from "./contract";
 export type { BotAvatar, BotMetadata, BotSection, ProjectCreateInput } from "./contract";
 
@@ -342,12 +342,9 @@ export default async function plugin(bb: BbPluginApi) {
       return JSON.stringify(await applyBotState(botId, stateMutationSchema.parse(normalizeStateMutation(change))));
     },
   });
+  // Retirement never refuses native dispatch, desk included: children's
+  // reports and wakes must keep arriving. The plugin's own paths refuse new work.
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
-    // A retired bot's desk takes nothing new: bb thread tell, automations and
-    // gate wakes included. Its other conversations keep receiving messages.
-    const deskOwner = store.owner(ctx.thread.id);
-    const refusal = retiredDeskRefusal(deskOwner ? store.get(deskOwner) : null, ctx.thread.id);
-    if (refusal) return { action: "reject", message: refusal };
     for (const block of ctx.input.blocks) {
       if (block.type !== "text" || block.visibility !== "agent-only") continue;
       const token = block.text.match(START_MARKER)?.[1];
@@ -486,7 +483,7 @@ export default async function plugin(bb: BbPluginApi) {
       // A retired bot keeps its desk pointer for bots_list readers.
       const current = store.owner(threadId);
       const owner = current ? store.get(current) : null;
-      if (owner && retiredDeskRefusal(owner, threadId)) refuseRetired(owner);
+      if (owner?.retiredAt && owner.mainThreadId === threadId) refuseRetired(owner);
       const botId = store.unbind(threadId); if (botId) publish(); return { ok: true as const, botId };
     }),
     conversation_assign: ({ botId, threadId, placeFirst }) => serial("registry", () => serial(botId, async () => {

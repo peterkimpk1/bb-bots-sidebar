@@ -366,12 +366,11 @@ order and thread bindings unchanged. Tools that read its desk from `bots_list`
 keep treating it as a desk. Its conversations open, archive and pin as before,
 and its state, avatar and desk status stay readable.
 
-A retired bot takes no new work. Each of these refuses with an error that names
-the bot and the date it retired:
+A retired bot takes no new work through the plugin's own paths. Each of these
+refuses with an error that names the bot and the date it retired:
 
-- anything into its desk (its `mainThreadId`): `bb bots message` to the bot or
-  `--thread` to the desk, and native dispatch such as `bb thread tell`,
-  automations and gate wakes;
+- `bb bots message` to its desk (its `mainThreadId`): the bot's default
+  destination, or `--thread` naming the desk;
 - `bb bots message --spawn`;
 - new conversations: `conversation_create` (the bot's + and New conversation
   actions), `conversation_fork`, and `conversation_assign` (assigning or dropping
@@ -391,19 +390,22 @@ existing bindings never change. The plugin records each thread it kept out
 (`threadExclusions` in `bots_list`), so these threads stay plain in Chats even
 after an unretire.
 
-Its other existing conversations keep working, so no live child is orphaned:
-`bb bots message --thread <conversation>`, `bb thread tell`, gate wakes and
-automations still reach them. Messages sent from those conversations give a
+The plugin never refuses native dispatch, so no live child is orphaned. Every
+conversation, desk included, still receives `bb thread tell`, gate wakes,
+automations and BB's own reports from child conversations, and
+`bb bots message --thread <conversation>` still reaches every conversation
+except the desk. Messages sent from its non-desk conversations give a
 `bb thread tell` reply command for that conversation; messages from the desk
-give no reply command. The sidebar leaves retired bots out of its bot list and the
+give no reply address. The sidebar leaves retired bots out of its bot list and the
 assignment dialog; BB's own thread list still shows their conversations. @
 mentions still find a retired bot, marked Retired, without messaging guidance.
 
 Bots Sidebar creates and fires no check-ins or schedules of its own. Check-ins
-are automations that target a desk; pause or delete them separately.
+are automations that target a desk. The bb-bots rollout that retires a bot
+pauses its check-ins; the plugin does not block them.
 
-Retiring twice keeps the first date. Unretiring removes the field and reopens
-its desk, new conversations and desk changes. The RPC is `retirement_set`
+Retiring twice keeps the first date. Unretiring removes the field and restores
+`bb bots message` to its desk, new conversations and desk changes. The RPC is `retirement_set`
 (`{botId, retired}`). Records written before retirement existed read as not
 retired. Unretire every bot before downgrading to a version without retirement:
 older versions reject a bot record that carries `retiredAt`.
