@@ -17,6 +17,13 @@ describe("explicit conversation ownership", () => {
   it("uses a known ancestor binding even when that ancestor is not loaded", () => {
     expect(conversationOwners([thread("child", 1, { parentThreadId: "missing" })], [{ threadId: "missing", botId: "one" }]).get("child")).toBe("one");
   });
+  it("treats an excluded thread and its descendants as plain chats", () => {
+    const owners = conversationOwners([
+      thread("root", 1), thread("old-child", 2, { parentThreadId: "root" }),
+      thread("new-child", 3, { parentThreadId: "root" }), thread("grandchild", 4, { parentThreadId: "new-child" }),
+    ], [{ threadId: "root", botId: "one" }], ["new-child"]);
+    expect([...owners]).toEqual([["root", "one"], ["old-child", "one"]]);
+  });
   it("does not infer ownership from a project or loop on malformed parent cycles", () => {
     const owners = conversationOwners([
       thread("one", 1, { parentThreadId: "two" }), thread("two", 1, { parentThreadId: "one" }), thread("unassigned", 1),

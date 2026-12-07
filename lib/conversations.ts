@@ -9,11 +9,14 @@ export function isWorking(thread: PluginSidebarThread): boolean {
 
 // Ownership is explicit (or inherited from the nearest bound ancestor), never
 // inferred from a project: several independent bots can link the same project.
+// An excluded thread (started under a retired bot) is plain and stops inheritance.
 export function conversationOwners(
   threads: readonly PluginSidebarThread[],
   bindings: readonly { threadId: string; botId: string }[],
+  exclusions: readonly string[] = [],
 ): Map<string, string> {
   const direct = new Map(bindings.map(({ threadId, botId }) => [threadId, botId]));
+  const excluded = new Set(exclusions);
   const byId = new Map(threads.map((thread) => [thread.id, thread]));
   const owners = new Map<string, string>();
   for (const thread of threads) {
@@ -23,6 +26,7 @@ export function conversationOwners(
       visited.add(id);
       const owner = direct.get(id);
       if (owner) { owners.set(thread.id, owner); break; }
+      if (excluded.has(id)) break;
       id = byId.get(id)?.parentThreadId ?? null;
     }
   }

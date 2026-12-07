@@ -120,7 +120,7 @@ export const deskStatusSchema = z.object({
 export type DeskStatusEntry = z.infer<typeof deskStatusSchema>;
 
 export const rpcContract = defineRpcContract({
-  bots_list: { input: z.null(), output: z.object({ bots: z.array(listedBotSchema), hosts: z.array(hostSchema), sections: z.array(sectionSchema), projects: z.array(projectSchema), threadBindings: z.array(z.object({ threadId: id, botId: id }).strict()), warnings: z.array(z.string()), personalProjectId: id, projectOwners: z.array(projectOwnerSchema).optional() }).strict() },
+  bots_list: { input: z.null(), output: z.object({ bots: z.array(listedBotSchema), hosts: z.array(hostSchema), sections: z.array(sectionSchema), projects: z.array(projectSchema), threadBindings: z.array(z.object({ threadId: id, botId: id }).strict()), threadExclusions: z.array(id).optional(), warnings: z.array(z.string()), personalProjectId: id, projectOwners: z.array(projectOwnerSchema).optional() }).strict() },
   project_browse: { input: projectBrowseInputSchema, output: projectBrowseOutputSchema },
   project_create: { input: projectCreateInputSchema, output: projectSchema },
   bot_create: { input: z.object({ ...editFields, hostId: id, launchPreset: launchPresetSchema.nullable().optional() }).strict(), output: metadataSchema },

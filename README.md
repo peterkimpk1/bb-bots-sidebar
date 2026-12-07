@@ -380,8 +380,13 @@ the bot and the date it retired:
   `bb bots desk --all` skips retired bots.
 
 New conversations in a project it owns stay unassigned in Chats instead of
-defaulting to it; ownership and membership are unchanged. Children started under
-its existing conversations still belong to it.
+defaulting to it; ownership and membership are unchanged. A native BB fork, or a
+child started under one of its conversations after it retired, stays a plain
+thread: it is not bound to the bot and gets none of its instructions or soul.
+Older unbound children still join it, so running work keeps its identity, and
+existing bindings never change. The plugin records each thread it kept out
+(`threadExclusions` in `bots_list`), so these threads stay plain in Chats even
+after an unretire.
 
 Its other existing conversations keep working, so no live child is orphaned:
 `bb bots message --thread <conversation>`, `bb thread tell`, gate wakes and

@@ -51,22 +51,32 @@ export default async function plugin(bb: BbPluginApi) {
   function owner(context: { id: string; parentThreadId?: string | null; sourceThreadId?: string | null }) {
     const explicit = store.owner(context.id);
     if (explicit) return explicit;
+    if (store.excluded(context.id)) return null;
     const inherited = (context.parentThreadId && store.owner(context.parentThreadId)) || (context.sourceThreadId && store.owner(context.sourceThreadId));
-    return inherited || null;
+    // A retired bot's identity never passes to a fork or child it does not already own.
+    return inherited && !store.get(inherited)?.retiredAt ? inherited : null;
   }
   async function resolveOwner(threadId: string, persist = true): Promise<string | null> {
     const chain: string[] = [];
     let current: string | null = threadId;
     let botId: string | null = null;
+    let createdAt = 0;
     while (current && !chain.includes(current)) {
       const explicit = store.owner(current);
       if (explicit) { botId = explicit; break; }
+      // A thread kept out of a retired bot stays plain, and nothing inherits through it.
+      if (store.excluded(current)) break;
       const thread = await bb.sdk.threads.get({ threadId: current });
+      if (!chain.length) createdAt = thread.createdAt;
       chain.push(current);
       botId = (thread.parentThreadId && store.owner(thread.parentThreadId)) || (thread.sourceThreadId && store.owner(thread.sourceThreadId)) || null;
       if (botId) break;
       current = thread.parentThreadId ?? thread.sourceThreadId;
     }
+    // Reads still see the inherited owner. Like routing, a retired bot gains a
+    // binding only for work that predates its retirement.
+    const retiredAt = botId ? store.get(botId)?.retiredAt : undefined;
+    if (persist && chain.length && retiredAt && createdAt >= Date.parse(retiredAt)) return null;
     if (botId && persist) for (const id of chain) store.bind(id, botId);
     return botId;
   }
@@ -142,7 +152,9 @@ export default async function plugin(bb: BbPluginApi) {
         const legacyHome = store.list().some((bot) => bot.legacyHomeProjectId === thread.projectId);
         if (!legacyHome && projects.some((project) => project.id === thread.projectId && project.kind === "standard")) projectToJoin = thread.projectId;
       }
-      const adopted = store.adoptInherited(thread.id, inherited, projectToJoin);
+      const adopted = store.inherit(thread.id, inherited, projectToJoin, thread.createdAt);
+      // Kept out of a retired bot: the sidebar shows it as a plain chat.
+      if (!adopted) { publish(); return null; }
       if (adopted.joined) await state.mirror(store.require(adopted.botId));
       if (adopted.changed) publish();
       return adopted.botId;
@@ -357,7 +369,7 @@ export default async function plugin(bb: BbPluginApi) {
       personalId = personal.id;
       const bots = store.list();
       const legacyHomes = new Set(bots.map((bot) => bot.legacyHomeProjectId));
-      return { bots: bots.map((bot) => ({ ...bot, retiredAt: bot.retiredAt ?? null })), projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings: store.bindings(), sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
+      return { bots: bots.map((bot) => ({ ...bot, retiredAt: bot.retiredAt ?? null })), projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings: store.bindings(), threadExclusions: store.exclusions(), sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
     },
     bot_create: ({ name, role, hostId, avatar, sectionId, linkedProjectIds, ownedProjectIds, soul, memory, settings, launchPreset }) => serial("registry", async () => {
       await importLegacy(); await validateLinks(linkedProjectIds); if (ownedProjectIds) await validateLinks(ownedProjectIds); validateSection(sectionId);
