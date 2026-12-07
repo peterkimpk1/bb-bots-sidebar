@@ -39,6 +39,11 @@ export default async function plugin(bb: BbPluginApi) {
     void run.finally(() => { if (locks.get(key) === run) locks.delete(key); }).catch(() => {});
     return run;
   }
+  // Retirement and the new work it refuses (a start with its project join, a
+  // desk replacement) hold this per-bot lock end to end, so each finishes
+  // before a retirement or sees it before changing anything. Order: lifecycle,
+  // then registry, then the bot's own key. Nothing holding those takes it.
+  const lifecycle = <T>(botId: string, operation: () => Promise<T>) => serial(`lifecycle:${botId}`, operation);
   async function personalProjectId() {
     if (personalId) return personalId;
     const project = (await bb.sdk.projects.list({ includePersonal: true })).find((project) => project.kind === "personal");
@@ -243,13 +248,16 @@ export default async function plugin(bb: BbPluginApi) {
   // The staged bb-bot-start token binds the thread in message.dispatch, before
   // first-turn agent configuration. This wins over parent/fork inheritance, so a
   // child spawned under another bot's conversation is never captured by it.
-  async function startBotConversation(botId: string, request: BotStartRequest, options: StartOptions) {
-    // Checked before the join, so a refused start leaves membership alone.
+  function startBotConversation(botId: string, request: BotStartRequest, options: StartOptions) {
+    return lifecycle(botId, () => startWithinLifecycle(botId, request, options));
+  }
+  // Callers hold the bot's lifecycle lock. Checked before the join, so a
+  // refused start leaves membership alone.
+  async function startWithinLifecycle(botId: string, request: BotStartRequest, options: StartOptions) {
     refuseRetired(store.require(botId));
     if (request.projectId !== await personalProjectId()) await updateProjectRole(botId, "join", request.projectId);
     return serial(botId, async () => {
       const bot = await state.prepare(botId);
-      refuseRetired(bot);
       await validateConversationProject(bot, request.projectId);
       const token = randomUUID(); store.stageStart(token, botId, request.projectId);
       const thread = await bb.sdk.threads.spawn({
@@ -289,7 +297,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Retiring keeps the bot listed with its bindings and main pointer; it only
   // refuses new work. Repeating either direction changes nothing.
   function setRetired(botId: string, retired: boolean): Promise<RetirementResult> {
-    return serial(botId, async () => {
+    return lifecycle(botId, () => serial(botId, async () => {
       const bot = store.require(botId);
       if (Boolean(bot.retiredAt) === retired) return { botId, name: bot.name, retiredAt: bot.retiredAt ?? null, changed: false };
       const next = store.mutate(botId, ({ retiredAt: _previous, ...current }) => ({
@@ -297,12 +305,13 @@ export default async function plugin(bb: BbPluginApi) {
       }));
       await state.mirror(next); publish();
       return { botId, name: next.name, retiredAt: next.retiredAt ?? null, changed: true };
-    });
+    }));
   }
   const desks = createDeskService({
     bb, store, resolveOwner, personalProjectId, publish,
     prepare: (botId) => serial(botId, () => state.prepare(botId)),
-    start: (botId, request, title) => startBotConversation(botId, request, { main: "set", title }),
+    exclusive: lifecycle,
+    start: (botId, request, title) => startWithinLifecycle(botId, request, { main: "set", title }),
     async changeSettings(botId, values, keys) {
       if (Object.keys(values).length) await applyBotState(botId, { target: "settings", action: "set", values });
       if (keys.length) await applyBotState(botId, { target: "settings", action: "unset", keys });

@@ -29,6 +29,9 @@ export interface DeskDeps {
   prepare(botId: string): Promise<BotMetadata>;
   personalProjectId(): Promise<string>;
   resolveOwner(threadId: string, persist?: boolean): Promise<string | null>;
+  /** Runs a whole per-bot replacement under the lock retirement takes. */
+  exclusive<T>(botId: string, operation: () => Promise<T>): Promise<T>;
+  /** Starts the new desk; the caller already holds exclusive(botId). */
   start(botId: string, request: BotStartRequest, title: string): Promise<{ threadId: string }>;
   changeSettings(botId: string, set: Settings, unset: string[]): Promise<void>;
   publish(): void;
@@ -47,7 +50,7 @@ const scriptSchema = z.looseObject({
   }),
 });
 
-export function createDeskService({ bb, store, prepare, personalProjectId, resolveOwner, start, changeSettings, publish }: DeskDeps) {
+export function createDeskService({ bb, store, prepare, personalProjectId, resolveOwner, exclusive, start, changeSettings, publish }: DeskDeps) {
   async function liveThreads(): Promise<ListedThread[]> {
     const rows: ListedThread[] = [];
     for (let offset = 0; ; offset += 100) {
@@ -159,9 +162,15 @@ export function createDeskService({ bb, store, prepare, personalProjectId, resol
     return ownedConversationProjectId({ bot, projects, owners: store.projectOwners(), personalProjectId: personal, main: null }) ?? personal;
   }
 
-  async function replaceOne(botId: string, request: DeskReplaceRequest, threads: readonly ListedThread[], old: ListedThread | null, now: number): Promise<DeskReplaceResult> {
+  function replaceOne(botId: string, request: DeskReplaceRequest, threads: readonly ListedThread[], old: ListedThread | null, now: number): Promise<DeskReplaceResult> {
+    return exclusive(botId, () => replaceExclusive(botId, request, threads, old, now));
+  }
+  async function replaceExclusive(botId: string, request: DeskReplaceRequest, threads: readonly ListedThread[], old: ListedThread | null, now: number): Promise<DeskReplaceResult> {
     const result: DeskReplaceResult = { botId, oldDeskId: old?.id ?? null, newDeskId: null, moved: [], automationsRetargeted: [] };
     try {
+      // A retirement that landed while an earlier bot was replaced: refuse
+      // before any desk or model change.
+      refuseRetired(store.require(botId));
       const change = deskSettingsChange(request.desk, request.until, now);
       if (change) await changeSettings(botId, change.set, change.unset);
       if (old && old.id === request.skipThreadId) return { ...result, skipped: "This desk is the conversation asking for the replacement; replace it from another conversation." };

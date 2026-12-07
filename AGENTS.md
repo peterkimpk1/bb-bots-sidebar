@@ -261,3 +261,6 @@ or reintroduce hover toolbars when making unrelated changes.
   `bot_thread_exclusions`, which outlives an unretire. Never rebind or unbind existing threads. A retired bot stays in `bots_list` with its main pointer and bindings, because
   Factory metrics, Factory pages and the bb-bots child archiver read desks from it. Never drop it
   from `bots_list`; only the sidebar UI leaves it out. Unretiring removes the field.
+  Retirement, a conversation start with its automatic project join, and each per-bot desk
+  replacement hold the `lifecycle:<botId>` lock end to end. Lock order is lifecycle, then
+  `registry`, then the bot's own key; code that holds either of the later two never takes it.

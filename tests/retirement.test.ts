@@ -358,6 +358,69 @@ describe("a retired bot refuses new work", () => {
   });
 });
 
+describe("retirement is serialized with the work it refuses", () => {
+  // Holds the first project lookup a start's join makes, so a retirement
+  // arrives while that start or desk replacement is in flight.
+  function holdJoin(host: Awaited<ReturnType<typeof setup>>["host"]) {
+    let release!: () => void, reached!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const joining = new Promise<void>((resolve) => { reached = resolve; });
+    let armed = true;
+    const standard = [project(), project("other")];
+    host.harness.inspection.sdk.stub("projects.list", async (args?: { includePersonal?: boolean }) => {
+      if (args?.includePersonal) return [...standard, { ...project(PERSONAL_ID), kind: "personal" as const, sources: [] }];
+      if (armed) { armed = false; reached(); await released; }
+      return standard;
+    });
+    return { joining, release };
+  }
+
+  it("lets a start that began first finish, join and spawn before the retirement lands", async () => {
+    const { host, atlas, retire, call } = await setup();
+    const { joining, release } = holdJoin(host);
+    const started = call("conversation_create", { botId: atlas.id, request: request("other") });
+    await joining;
+    const retiring = retire(atlas.id);
+    release();
+    const [start, retirement] = await Promise.allSettled([started, retiring]);
+    expect(start.status).toBe("fulfilled");
+    expect(host.spawns).toHaveLength(1);
+    expect(host.store.require(atlas.id).linkedProjectIds).toContain("other");
+    expect(retirement.status).toBe("fulfilled");
+    expect(host.store.require(atlas.id).retiredAt).toBeTruthy();
+  });
+
+  it("lets a desk replacement that began first finish, model included, before the retirement lands", async () => {
+    const { host, atlas, retire, call } = await setup();
+    const { joining, release } = holdJoin(host);
+    const replacing = call("desk_replace", { botIds: [atlas.id], desk: SOL }) as Promise<{ results: { botId: string; newDeskId: string | null; error?: string }[] }>;
+    await joining;
+    const retiring = retire(atlas.id);
+    release();
+    const [{ results: [result] }] = await Promise.all([replacing, retiring]);
+    expect(result).toMatchObject({ botId: atlas.id, newDeskId: expect.any(String) });
+    expect(result!.error).toBeUndefined();
+    const bot = host.store.require(atlas.id);
+    expect(bot).toMatchObject({ mainThreadId: result!.newDeskId, settings: { desk: SOL }, retiredAt: expect.any(String) });
+    expect(host.threads.get("Atlas-desk")!.archivedAt).not.toBeNull();
+  });
+
+  it("refuses a bot that retired while an earlier bot in the same replacement ran, before any change", async () => {
+    const { host, atlas, beryl, retire, call } = await setup();
+    const { joining, release } = holdJoin(host);
+    const replacing = call("desk_replace", { botIds: [beryl.id, atlas.id], desk: SOL }) as Promise<{ results: { botId: string; newDeskId: string | null; error?: string }[] }>;
+    await joining;
+    const { retiredAt } = await retire(atlas.id);
+    release();
+    const { results } = await replacing;
+    expect(results.map((entry) => [entry.botId, Boolean(entry.newDeskId)])).toEqual([[beryl.id, true], [atlas.id, false]]);
+    expect(results[1]!.error).toMatch(refusal(atlas, retiredAt!));
+    expect(host.store.require(atlas.id)).toMatchObject({ mainThreadId: "Atlas-desk", settings: {} });
+    expect(host.threads.get("Atlas-desk")!.archivedAt).toBeNull();
+    expect(host.spawns).toHaveLength(1);
+  });
+});
+
 describe("unretire", () => {
   it("restores messages, new conversations and desk replacement", async () => {
     const { host, atlas, retire, call, run, send } = await setup();
