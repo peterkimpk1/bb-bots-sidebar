@@ -29,7 +29,7 @@ export function applyState(bot: BotMetadata, file: StoredStateFile, content: str
   if (file === "AGENTS.md") return { ...bot, agents: content };
   if (file === "MEMORY.md") return { ...bot, memory: content };
   const next = { ...bot, settings: settingsSchema.parse(JSON.parse(content)) };
-  if (!legacyImport) refuseRetiredDeskSettings(bot, bot.settings, next.settings);
+  refuseRetiredDeskSettings(bot, bot.settings, next.settings);
   if (stateContent(next, file).length > 16384) throw new Error(`${file} is too large`);
   return next;
 }

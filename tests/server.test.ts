@@ -363,3 +363,21 @@ it("rejects memory above 3000 through editor and raw-state RPCs without partial 
   expect(host.store.require(bot.id)).toEqual(bot);
   expect(host.store.list()).toHaveLength(1);
 });
+
+it("prepares both v2 desk settings before retiring a bot on its first access", async () => {
+  const host = await setup();
+  const old = legacyRecord();
+  host.seedLegacy(old);
+  const put = (file: string, text: string) => host.put(old.hostId, `${old.homePath}/${file}`, text);
+  const desk = { model: "permanent", providerId: "codex", reasoningLevel: "high" };
+  const settings = { desk, deskOverride: { ...desk, model: "temporary", until: "2099-01-01T00:00:00Z" } };
+  put("bot.json", JSON.stringify({ version: 2, id: old.id }));
+  put("SOUL.md", old.soul); put("AGENTS.md", old.agents); put("MEMORY.md", old.memory);
+  put("settings.json", JSON.stringify(settings));
+  await host.harness.behavior.callRpc("retirement_set", { botId: old.id, retired: true });
+  expect(host.store.require(old.id)).toMatchObject({ stateReady: true, retiredAt: expect.any(String), settings });
+  put("settings.json", "{}");
+  await host.reload();
+  await host.harness.behavior.callRpc("state_read", { botId: old.id, file: "settings.json" });
+  expect(host.store.require(old.id).settings).toEqual(settings);
+});

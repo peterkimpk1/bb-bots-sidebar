@@ -1,4 +1,4 @@
-import { threadOwnership, type OwnershipThread, type ThreadLineage } from "./lib/thread-ownership";
+import { threadOwnership, type OwnershipThread } from "./lib/thread-ownership";
 import { rmSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi, NewThreadRequest, PluginAgentConfigurationContext } from "@get-bb/plugin-sdk";
@@ -54,21 +54,18 @@ export default async function plugin(bb: BbPluginApi) {
   }
   // Configuration may inspect a fork before its creation handler finishes.
   // Keep reads pure so they cannot preempt the atomic inherited bind + join.
-  // BB's synchronous configure hook only supplies links. Keep the timestamps
-  // and ancestry of non-root conversations, never their titles or content.
-  const observed = new Map<string, ThreadLineage>();
-  function observe(row: ThreadLineage) {
+  // BB configures agents synchronously. Keep only ancestry links for that lookup.
+  const observed = new Map<string, OwnershipThread>();
+  function observe(row: OwnershipThread) {
     if (row.parentThreadId || row.sourceThreadId) {
-      observed.set(row.id, { id: row.id, parentThreadId: row.parentThreadId, sourceThreadId: row.sourceThreadId, createdAt: row.createdAt });
+      observed.set(row.id, { id: row.id, parentThreadId: row.parentThreadId, sourceThreadId: row.sourceThreadId });
     } else observed.delete(row.id);
   }
-  let loadedAncestry = false;
   async function observeLiveThreads() {
     try {
       const rows = await liveThreads(bb, true);
       for (const row of rows) observe(row);
       await listedOwners(bb, store, rows, observe);
-      loadedAncestry = true;
     } catch {
       // Direct bindings are available offline. Dispatch supplies authoritative
       // thread data for an inherited conversation if the snapshot is incomplete.
@@ -76,13 +73,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
   function owner(context: PluginAgentConfigurationContext["thread"]) {
-    const row = { ...observed.get(context.id), ...context };
-    const result = threadOwnership(context.id, store.owner, id => id === row.id ? row : observed.get(id), store.retirementIntervals());
+    const result = threadOwnership(context.id, store.owner, id => id === context.id ? context : observed.get(id));
     return "botId" in result ? result.botId : null;
   }
   async function resolveOwner(threadId: string, rows = new Map<string, OwnershipThread>()): Promise<string | null> {
     for (;;) {
-      const result = threadOwnership(threadId, store.owner, id => rows.get(id), store.retirementIntervals());
+      const result = threadOwnership(threadId, store.owner, id => rows.get(id));
       if ("botId" in result) return result.botId;
       const row = await bb.sdk.threads.get({ threadId: result.missing });
       rows.set(row.id, row);
@@ -163,9 +159,9 @@ export default async function plugin(bb: BbPluginApi) {
         const legacyHome = store.list().some((bot) => bot.legacyHomeProjectId === thread.projectId);
         if (!legacyHome && projects.some((project) => project.id === thread.projectId && project.kind === "standard")) projectToJoin = thread.projectId;
       }
-      // Project discovery can yield to another binding or lifecycle transition.
+      // Project discovery can yield to another binding.
       // Resolve the collected path again synchronously at the bind + join.
-      const current = threadOwnership(thread.id, store.owner, id => ancestry.get(id), store.retirementIntervals());
+      const current = threadOwnership(thread.id, store.owner, id => ancestry.get(id));
       if (!("botId" in current) || !current.botId) return null;
       const adopted = store.adoptInherited(thread.id, current.botId, projectToJoin);
       if (adopted.joined) await state.mirror(store.require(adopted.botId));
@@ -306,7 +302,7 @@ export default async function plugin(bb: BbPluginApi) {
   // refuses new work. Repeating either direction changes nothing.
   function setRetired(botId: string, retired: boolean): Promise<RetirementResult> {
     return lifecycle(botId, () => serial(botId, async () => {
-      if (retired && !store.require(botId).retiredAt) await observeLiveThreads();
+      if (retired && !store.require(botId).retiredAt) await state.prepare(botId);
       const { bot, changed } = store.transitionRetirement(botId, retired);
       if (changed) { await state.mirror(bot); publish(); }
       return { botId, name: bot.name, retiredAt: bot.retiredAt ?? null, changed };
@@ -376,7 +372,6 @@ export default async function plugin(bb: BbPluginApi) {
     project_create: (input) => serial("project-create", () => serial(`project-create:${input.requestId}`, () => createWorkProject(bb, store, input))),
     bots_list: async () => {
       const warnings = await importLegacy();
-      if (!loadedAncestry && store.list().length) await observeLiveThreads();
       await Promise.all(store.list().map((bot) => serial(bot.id, () => state.prepare(bot.id))));
       const [hosts, projects] = await Promise.all([bb.sdk.hosts.list(), bb.sdk.projects.list({ includePersonal: true })]);
       const personal = projects.find((project) => project.kind === "personal");
@@ -385,16 +380,7 @@ export default async function plugin(bb: BbPluginApi) {
       const bots = store.list();
       const legacyHomes = new Set(bots.map((bot) => bot.legacyHomeProjectId));
       const threadBindings = store.bindings();
-      const direct = new Map(threadBindings.map(row => [row.threadId, row.botId]));
-      const retirementIntervals = store.retirementIntervals();
-      // Supply only inherited bot ancestry. Sidebars may omit sourceThreadId
-      // or unload an intermediate parent. These rows are never direct bindings.
-      const threadLineage = [...observed.values()].filter(row => {
-        if (direct.has(row.id)) return false;
-        const result = threadOwnership(row.id, id => direct.get(id), id => observed.get(id), retirementIntervals);
-        return "botId" in result && result.botId !== null;
-      });
-      return { bots: bots.map((bot) => ({ ...bot, retiredAt: bot.retiredAt ?? null })), projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings, retirementIntervals, threadLineage, sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
+      return { bots: bots.map((bot) => ({ ...bot, retiredAt: bot.retiredAt ?? null })), projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings, sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
     },
     bot_create: ({ name, role, hostId, avatar, sectionId, linkedProjectIds, ownedProjectIds, soul, memory, settings, launchPreset }) => serial("registry", async () => {
       await importLegacy(); await validateLinks(linkedProjectIds); if (ownedProjectIds) await validateLinks(ownedProjectIds); validateSection(sectionId);
@@ -493,23 +479,27 @@ export default async function plugin(bb: BbPluginApi) {
         const ancestor = await bb.sdk.threads.get({ threadId: current });
         current = ancestor.parentThreadId;
       }
-      const before = await resolveOwner(threadId, new Map([[threadId, thread]]));
-      const after = await resolveOwner(threadId, new Map([[threadId, { ...thread, parentThreadId }]]));
-      const move = async () => {
-        if (before !== after) {
-          if (before) refuseRetired(store.require(before));
-          if (after) refuseRetired(store.require(after));
-        }
+      const rows = new Map([[threadId, thread], [parentThreadId, parent]]);
+      const destination = await resolveOwner(parentThreadId, rows);
+      const before = await resolveOwner(threadId, rows);
+      rows.set(threadId, { ...thread, parentThreadId });
+      const after = await resolveOwner(threadId, rows);
+      let move = async () => {
         observe(await bb.sdk.threads.update({ threadId, parentThreadId }));
         publish();
         return { ok: true } as const;
       };
-      // The registry serializes parent changes and assignments. Also hold the
-      // affected bot keys across BB's update so retirement cannot pass it.
-      if (before === after) return move();
-      if (before && after) return serial(before, () => serial(after, move));
-      const affected = before ?? after;
-      return affected ? serial(affected, move) : move();
+      // A fork source can determine ownership independently of the new parent.
+      // Hold every affected bot key through the update. The outer registry
+      // lock serializes moves, including moves in opposite directions.
+      const affected = new Set([destination]);
+      if (before !== after) { affected.add(before); affected.add(after); }
+      for (const botId of affected) {
+        if (!botId) continue;
+        const next = move;
+        move = () => serial(botId, async () => { refuseRetired(store.require(botId)); return next(); });
+      }
+      return move();
     }),
     conversation_unassign: ({ threadId }) => serial("registry", async () => {
       // A retired bot keeps its desk pointer for bots_list readers.

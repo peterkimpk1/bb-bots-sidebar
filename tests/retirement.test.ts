@@ -7,7 +7,7 @@ import { backend, PERSONAL_ID, project, request } from "./backend-fixture";
 const hosts: Awaited<ReturnType<typeof backend>>[] = [];
 afterEach(async () => { for (const host of hosts.splice(0)) await host.harness.lifecycle.dispose(); });
 
-type Listed = { bots: (BotMetadata & { retiredAt: string | null })[]; threadBindings: { threadId: string; botId: string }[]; retirementIntervals: { botId: string; start: number; end: number | null }[] };
+type Listed = { bots: (BotMetadata & { retiredAt: string | null })[]; threadBindings: { threadId: string; botId: string }[] };
 const SOL = { providerId: "codex", model: "gpt-6.1-sol", reasoningLevel: "high" };
 
 // Atlas is the bot that retires: a desk with a live child, both bound to it.
@@ -187,100 +187,13 @@ describe("a retired bot refuses new work", () => {
     expect(host.store.owner("Atlas-desk")).toBe(atlas.id);
   });
 
-  it.each([["the creation event", true], ["a dispatch", false]])("keeps a project conversation seen at %s during retirement in Chats after an unretire", async (_label, created) => {
-    const { host, atlas, retire, call } = await setup();
-    await call("state_apply", { botId: atlas.id, change: { target: "project", action: "own", projectId: "other" } });
-    const pending = (id: string) => { const thread = makeThreadResponse({ id, projectId: "other", status: "pending", originPluginId: null, createdAt: Date.now() + 1 }); host.threads.set(id, thread); return thread; };
-    const dispatch = (thread: ReturnType<typeof pending>) => host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread, project: { id: "other" }, input: { blocks: [], text: "hello" } }));
+  it("still binds an older unbound child of a retired bot on a gate wake", async () => {
+    const { host, atlas, retire } = await setup();
+    const thread = makeThreadResponse({ id: "older", projectId: "project", parentThreadId: "Atlas-desk", createdAt: 2 });
+    host.threads.set(thread.id, thread);
     await retire(atlas.id);
-    const during = pending("during-retirement");
-    during.createdAt = Date.now();
-    if (created) await host.harness.behavior.emitThreadEvent("thread.created", { thread: during });
-    else await dispatch(during);
-    expect(host.store.owner(during.id)).toBeNull();
-    await retire(atlas.id, false);
-    // Its first turn after the unretire still leaves it unassigned.
-    await dispatch(during);
-    expect(host.store.owner(during.id)).toBeNull();
-    const after = pending("after-unretire");
-    await dispatch(after);
-    expect(host.store.owner(after.id)).toBe(atlas.id);
-  });
-
-  describe("native forks and children", () => {
-    async function nativeSetup() {
-      const context = await setup();
-      const { host } = context;
-      host.store.bind("Atlas-child", context.atlas.id);
-      const fresh = (id: string, link: { parentThreadId?: string; sourceThreadId?: string }) => {
-        const thread = makeThreadResponse({ id, projectId: "project", originPluginId: "side-chat", createdAt: Date.now() + 1, ...link });
-        host.threads.set(id, thread); return thread;
-      };
-      const route = async (thread: ReturnType<typeof fresh>) => {
-        await host.harness.behavior.emitThreadEvent("thread.created", { thread });
-        await host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread, project: { id: "project" }, input: { blocks: [], text: "start" } }));
-      };
-      const configure = (thread: ReturnType<typeof fresh>) => host.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id: thread.id, parentThreadId: thread.parentThreadId, sourceThreadId: thread.sourceThreadId }, project: { id: "project" } }));
-      return { ...context, fresh, route, configure };
-    }
-
-    it("leaves a native fork or child of a retired bot plain, without its identity, and keeps existing bindings", async () => {
-      const { host, atlas, retire, fresh, route, configure, list } = await nativeSetup();
-      await retire(atlas.id);
-      const before = (await list()).threadBindings;
-      const fork = fresh("native-fork", { sourceThreadId: "Atlas-desk" });
-      const child = fresh("native-child", { parentThreadId: "Atlas-child" });
-      // Configuration can run before the creation handler; it must not inherit either.
-      for (const thread of [fork, child]) expect((await configure(thread)).tools).toEqual([]);
-      for (const thread of [fork, child]) {
-        await route(thread);
-        expect(host.store.owner(thread.id)).toBeNull();
-        const configuration = await configure(thread);
-        expect(configuration.tools).toEqual([]);
-        expect(configuration.instructions ?? "").not.toContain("You are Atlas.");
-      }
-      const after = await list();
-      expect(after.threadBindings).toEqual(before);
-      expect(after.retirementIntervals).toEqual([{ botId: atlas.id, start: Date.parse(after.bots[0]!.retiredAt!), end: null }]);
-      // Existing conversations keep their identity.
-      expect((await configure(host.threads.get("Atlas-child")!)).instructions).toContain("You are Atlas.");
-    });
-
-    it("keeps them plain after an unretire, including their own children", async () => {
-      const { host, atlas, retire, fresh, route, configure } = await nativeSetup();
-      await retire(atlas.id);
-      const fork = fresh("native-fork", { sourceThreadId: "Atlas-desk" });
-      fork.createdAt = Date.now();
-      await route(fork);
-      await retire(atlas.id, false);
-      const grandchild = fresh("grandchild", { parentThreadId: fork.id });
-      await route(fork); await route(grandchild);
-      for (const thread of [fork, grandchild]) {
-        expect(host.store.owner(thread.id)).toBeNull();
-        expect((await configure(thread)).tools).toEqual([]);
-      }
-      const later = fresh("later-fork", { sourceThreadId: "Atlas-desk" });
-      await route(later);
-      expect(host.store.owner(later.id)).toBe(atlas.id);
-    });
-
-    it("still binds an older unbound child of a retired bot, so live work keeps its identity", async () => {
-      const { host, atlas, retire, configure } = await nativeSetup();
-      host.threads.set("older", makeThreadResponse({ id: "older", projectId: "project", parentThreadId: "Atlas-desk", createdAt: 2 }));
-      await retire(atlas.id);
-      const older = host.threads.get("older")!;
-      await host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: older, project: { id: "project" }, input: { blocks: [], text: "gate wake" } }));
-      expect(host.store.owner("older")).toBe(atlas.id);
-      expect((await configure(older)).instructions).toContain("You are Atlas.");
-    });
-
-    it("never binds an unrouted child to a retired bot through its state tools", async () => {
-      const { host, atlas, retire, fresh } = await nativeSetup();
-      await retire(atlas.id);
-      const child = fresh("unrouted", { parentThreadId: "Atlas-desk" });
-      await expect(host.harness.behavior.callAgentTool("bot_read_state", { target: "identity" }, { threadId: child.id, projectId: "project" })).rejects.toThrow(/not assigned to a bot/);
-      expect(host.store.owner(child.id)).toBeNull();
-    });
+    await host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread, input: { blocks: [], text: "gate wake" } }));
+    expect(host.store.owner(thread.id)).toBe(atlas.id);
   });
 
   it("refuses desk_replace and its desk model switch before changing anything", async () => {
@@ -472,61 +385,7 @@ describe("@ mentions", () => {
   });
 });
 
-describe("retirement interval ownership", () => {
-  async function interval() {
-    const ctx = await setup();
-    const now = Date.now();
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(now);
-      await ctx.retire(ctx.atlas.id);
-      vi.setSystemTime(now + 100);
-      await ctx.retire(ctx.atlas.id, false);
-      vi.setSystemTime(now + 200);
-      await ctx.retire(ctx.atlas.id);
-      vi.setSystemTime(now + 300);
-      await ctx.retire(ctx.atlas.id, false);
-    } finally { vi.useRealTimers(); }
-    return { ...ctx, now };
-  }
-
-  it.each(["list", "desk_status", "desk_replace"])("keeps a never-routed fork out of %s after unretire", async (path) => {
-    const { host, atlas, now, run, call } = await interval();
-    host.store.save({ ...host.store.require(atlas.id), threadOrder: [] });
-    host.threads.set("fork", makeThreadResponse({ id: "fork", sourceThreadId: "Atlas-desk", projectId: "project", createdAt: now }));
-    if (path === "list") expect(JSON.parse((await run(["list", "--json"])).stdout!).bots[0].mainThreadId).toBe("Atlas-desk");
-    if (path === "desk_status") expect(await call(path, null)).toMatchObject({ bots: [expect.objectContaining({ deskId: "Atlas-desk" }), expect.anything()] });
-    if (path === "desk_replace") {
-      await call(path, { botIds: [atlas.id] });
-      expect(host.threads.get("fork")!.archivedAt).toBeNull();
-      expect(host.threads.get("Atlas-desk")!.archivedAt).not.toBeNull();
-    }
-  });
-
-  it("uses all closed intervals at delayed first dispatch, including for project defaults and descendants", async () => {
-    const { host, atlas, now } = await interval();
-    host.store.changeProjectRole(atlas.id, "other", "own");
-    host.bb.storage.database().prepare("UPDATE bot_project_owners SET assigned_at = 1").run();
-    for (const [id, parent, createdAt, owned] of [
-      ["first", "Atlas-desk", now, false], ["between", "Atlas-desk", now + 101, true],
-      ["closing-ms", "Atlas-desk", now + 100, false], ["second", null, now + 299, false], ["later", "first", now + 300, false],
-    ] as const) {
-      const thread = makeThreadResponse({ id, parentThreadId: parent, projectId: "other", createdAt, status: "pending" });
-      host.threads.set(id, thread);
-      await host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread }));
-      expect(host.store.owner(id)).toBe(owned ? atlas.id : null);
-    }
-  });
-
-  it("does not issue state tools or accept replies through an unseen retirement-period ancestor", async () => {
-    const { host, atlas, now, run } = await interval();
-    for (const [id, parent, createdAt] of [["middle", "Atlas-desk", now], ["leaf", "middle", now + 300]] as const)
-      host.threads.set(id, makeThreadResponse({ id, parentThreadId: parent, createdAt }));
-    expect((await run(["message", atlas.id, "reply", "--thread", "leaf"])).exitCode).toBe(1);
-    await expect(host.harness.behavior.callAgentTool("bot_read_state", { target: "identity" }, { threadId: "leaf", projectId: "project" })).rejects.toThrow(/not assigned/);
-    expect(host.store.owner("middle")).toBeNull();
-  });
-
+describe("retirement during nesting and delivery", () => {
   it("refuses nesting an older chat under a retired bot before changing its parent", async () => {
     const { host, atlas, call, retire } = await setup();
     host.threads.set("plain", makeThreadResponse({ id: "plain", createdAt: 1, projectId: "project" }));
@@ -552,18 +411,6 @@ describe("retirement interval ownership", () => {
       expect(host.store.require(atlas.id).retiredAt).toBeUndefined();
     } finally { release(); await Promise.all([sending, retiring]); }
   });
-
-  it("publishes both retirement intervals for a parent-only sidebar after reload", async () => {
-    const { host, atlas, now, list } = await interval();
-    const fork = makeThreadResponse({ id: "older-fork", sourceThreadId: "Atlas-desk", createdAt: now - 1 });
-    host.threads.set(fork.id, fork);
-    await host.reload();
-    expect(await list()).toMatchObject({ threadLineage: expect.arrayContaining([
-      { id: fork.id, parentThreadId: null, sourceThreadId: "Atlas-desk", createdAt: now - 1 },
-    ]), retirementIntervals: [
-      { botId: atlas.id, start: now, end: now + 100 }, { botId: atlas.id, start: now + 200, end: now + 300 },
-    ] });
-  });
 });
 
 describe("ownership across SDK boundaries", () => {
@@ -571,6 +418,8 @@ describe("ownership across SDK boundaries", () => {
     const { host, atlas, retire } = await setup();
     const child = makeThreadResponse({ id: "older-grandchild", parentThreadId: "Atlas-child", createdAt: 3 });
     host.threads.set(child.id, child);
+    // The children predate plugin activation and have no creation event to replay.
+    await host.reload();
     await retire(atlas.id);
     const configure = () => host.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: child }));
     expect((await configure()).instructions).toContain("You are Atlas.");
@@ -600,26 +449,6 @@ describe("ownership across SDK boundaries", () => {
     expect(send).not.toHaveBeenCalled();
     expect(host.store.require(beryl.id).retiredAt).toBeUndefined();
   });
-
-  it("uses creation time when unretire finishes during a delayed ancestry lookup", async () => {
-    const { host, atlas, retire } = await setup();
-    const { retiredAt } = await retire(atlas.id);
-    const leaf = makeThreadResponse({ id: "late-event", parentThreadId: "Atlas-child", projectId: "other", createdAt: Date.parse(retiredAt!) });
-    host.threads.set(leaf.id, leaf);
-    let arrive!: () => void, release!: () => void;
-    const paused = new Promise<void>(r => { arrive = r; });
-    const resumed = new Promise<void>(r => { release = r; });
-    host.harness.inspection.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
-      if (threadId === "Atlas-child") { arrive(); await resumed; }
-      return host.threads.get(threadId)!;
-    });
-    const routing = host.harness.behavior.emitThreadEvent("thread.created", { thread: leaf });
-    await paused;
-    try { await retire(atlas.id, false); } finally { release(); }
-    expect((await routing).errors).toEqual([]);
-    expect(host.store.owner(leaf.id)).toBeNull();
-    expect(host.store.require(atlas.id).linkedProjectIds).toEqual(["project"]);
-  });
 });
 
 it("preserves an unbound live child's identity when nesting would take it out of its retired bot", async () => {
@@ -641,24 +470,67 @@ it("selects the current desk after a preceding lifecycle operation replaces it",
   expect(host.threads.get("Atlas-child")!.parentThreadId).toBe(second.newDeskId);
 });
 
-it("checks history again at bind and join when both transitions finish during project discovery", async () => {
-  const { host, atlas, retire } = await setup();
-  vi.useFakeTimers({ toFake: ["Date"] });
-  try {
-    const thread = makeThreadResponse({ id: "in-flight", projectId: "other", parentThreadId: "Atlas-desk", createdAt: Date.now() });
+describe("continuing work after retirement", () => {
+  it.each(["list", "desk_status"])("%s reports the saved desk through reordering, archival and a missing pointer", async reader => {
+    const { host, atlas, run, retire, call } = await setup();
+    host.store.bind("alternative", atlas.id);
+    host.threads.set("alternative", makeThreadResponse({ id: "alternative", projectId: "project", createdAt: 3 }));
+    host.store.mutate(atlas.id, bot => ({ ...bot, threadOrder: ["alternative", "Atlas-desk"] }));
+    const reported = async () => {
+      if (reader === "list") return JSON.parse((await run(["list", "--json"])).stdout!).bots[0].mainThreadId;
+      const { bots } = await call("desk_status", null) as { bots: { botId: string; deskId: string | null }[] };
+      return bots.find(bot => bot.botId === atlas.id)!.deskId;
+    };
+    expect(await reported()).toBe("alternative");
+    await retire(atlas.id);
+    expect(await reported()).toBe("Atlas-desk");
+    host.threads.set("Atlas-desk", { ...host.threads.get("Atlas-desk")!, archivedAt: 8 });
+    expect(await reported()).toBe("Atlas-desk");
+    await retire(atlas.id, false);
+    expect(await reported()).toBe("alternative");
+    host.store.mutate(atlas.id, bot => ({ ...bot, mainThreadId: null }));
+    await retire(atlas.id);
+    expect(await reported()).toBeNull();
+  });
+
+  it.each(["parentThreadId", "sourceThreadId"] as const)("inherits a live child's identity via %s before and after unretire", async link => {
+    const { host, atlas, retire } = await setup();
+    host.store.bind("Atlas-child", atlas.id);
+    await retire(atlas.id);
+    const thread = makeThreadResponse({ id: "continuation", [link]: "Atlas-child", createdAt: Date.now(), projectId: "other", status: "pending" });
     host.threads.set(thread.id, thread);
-    let arrive!: () => void, release!: () => void;
-    const paused = new Promise<void>(r => { arrive = r; });
-    const resumed = new Promise<void>(r => { release = r; });
-    host.harness.inspection.sdk.stub("projects.list", async () => { arrive(); await resumed; return host.projects; });
-    const routing = host.harness.behavior.emitThreadEvent("thread.created", { thread });
-    await paused;
-    try {
-      await retire(atlas.id);
-      await retire(atlas.id, false);
-    } finally { release(); }
-    expect((await routing).errors).toEqual([]);
+    const config = () => host.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread }));
+    const read = () => host.harness.behavior.callAgentTool("bot_read_state", { target: "identity" }, { threadId: thread.id, projectId: "other" });
+    expect((await config()).instructions).toContain("You are Atlas.");
+    expect(JSON.parse(await read() as string).botId).toBe(atlas.id);
     expect(host.store.owner(thread.id)).toBeNull();
-    expect(host.store.require(atlas.id).linkedProjectIds).toEqual(["project"]);
-  } finally { vi.useRealTimers(); }
+    if (link === "parentThreadId") {
+      expect((await host.harness.behavior.emitThreadEvent("thread.created", { thread })).errors).toEqual([]);
+    } else {
+      const decision = await host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread }));
+      expect(decision).toEqual({ action: "proceed" });
+    }
+    expect(host.store.owner(thread.id)).toBe(atlas.id);
+    expect(host.store.require(atlas.id).linkedProjectIds).toContain("other");
+    await retire(atlas.id, false);
+    await host.reload();
+    expect((await config()).instructions).toContain("You are Atlas.");
+    expect(JSON.parse(await read() as string).botId).toBe(atlas.id);
+  });
+
+  it("refuses plugin nesting into a retired parent even when the moved chat is already bound", async () => {
+    const { host, atlas, retire, call } = await setup();
+    await retire(atlas.id);
+    await expect(call("conversation_nest", { threadId: "Beryl-desk", parentThreadId: "Atlas-child" })).rejects.toThrow(/retired/);
+    expect(host.threads.get("Beryl-desk")!.parentThreadId).toBeNull();
+  });
+});
+
+it("refuses plugin nesting that would give an unbound fork to its retired source", async () => {
+  const { host, atlas, retire, call } = await setup();
+  host.threads.set("parent", makeThreadResponse({ id: "parent", parentThreadId: "Beryl-desk", projectId: "project" }));
+  host.threads.set("fork", makeThreadResponse({ id: "fork", sourceThreadId: "Atlas-desk", parentThreadId: "Beryl-desk", projectId: "project", createdAt: 1 }));
+  await retire(atlas.id);
+  await expect(call("conversation_nest", { threadId: "fork", parentThreadId: "parent" })).rejects.toThrow(/retired/);
+  expect(host.threads.get("fork")!.parentThreadId).toBe("Beryl-desk");
 });
