@@ -1,3 +1,4 @@
+import { threadOwnership, type RetirementInterval, type ThreadLineage, type OwnershipThread } from "./thread-ownership";
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { orderConversations } from "./conversation-order";
 
@@ -7,28 +8,21 @@ export function isWorking(thread: PluginSidebarThread): boolean {
   return WORKING_INDICATORS.has(thread.indicator) || Object.values(thread.activity).some((count) => count > 0);
 }
 
-// Ownership is explicit (or inherited from the nearest bound ancestor), never
-// inferred from a project: several independent bots can link the same project.
-// An excluded thread (started under a retired bot) is plain and stops inheritance.
 export function conversationOwners(
   threads: readonly PluginSidebarThread[],
   bindings: readonly { threadId: string; botId: string }[],
-  exclusions: readonly string[] = [],
+  intervals: readonly RetirementInterval[] = [],
+  lineage: readonly ThreadLineage[] = [],
 ): Map<string, string> {
   const direct = new Map(bindings.map(({ threadId, botId }) => [threadId, botId]));
-  const excluded = new Set(exclusions);
-  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const byId = new Map<string, OwnershipThread>(lineage.map(row => [row.id, row]));
+  for (const row of threads) {
+    byId.set(row.id, { ...row, sourceThreadId: row.sourceThreadId ?? byId.get(row.id)?.sourceThreadId ?? null });
+  }
   const owners = new Map<string, string>();
-  for (const thread of threads) {
-    let id: string | null = thread.id;
-    const visited = new Set<string>();
-    while (id && !visited.has(id)) {
-      visited.add(id);
-      const owner = direct.get(id);
-      if (owner) { owners.set(thread.id, owner); break; }
-      if (excluded.has(id)) break;
-      id = byId.get(id)?.parentThreadId ?? null;
-    }
+  for (const row of threads) {
+    const result = threadOwnership(row.id, id => direct.get(id), id => byId.get(id), intervals);
+    if ("botId" in result && result.botId) owners.set(row.id, result.botId);
   }
   return owners;
 }

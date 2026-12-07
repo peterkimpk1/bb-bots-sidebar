@@ -359,8 +359,7 @@ bb bots retire Chief       # or the bot ID; --json prints {botId, name, retiredA
 bb bots unretire Chief
 ```
 
-Retiring sets the bot's `retiredAt` to the current ISO time and changes nothing
-else. The bot stays in `bb bots list` and in the `bots_list` RPC, which returns
+Retiring opens a retirement interval and sets the bot's `retiredAt` to the same instant in ISO format. The bot stays in `bb bots list` and in the `bots_list` RPC, which returns
 `retiredAt` for every bot (null when active), with its `mainThreadId`, thread
 order and thread bindings unchanged. Tools that read its desk from `bots_list`
 keep treating it as a desk. Its conversations open, archive and pin as before,
@@ -381,14 +380,44 @@ refuses with an error that names the bot and the date it retired:
   `bot_update_state`, `state_update` and the editor. Other settings stay editable;
 - moving its desk with `main_set`, or unassigning the desk.
 
-New conversations in a project it owns stay unassigned in Chats instead of
-defaulting to it; ownership and membership are unchanged. A native BB fork, or a
-child started under one of its conversations after it retired, stays a plain
-thread: it is not bound to the bot and gets none of its instructions or soul.
-Older unbound children still join it, so running work keeps its identity, and
-existing bindings never change. The plugin records each thread it kept out
-(`threadExclusions` in `bots_list`), so these threads stay plain in Chats even
-after an unretire.
+BB uses the thread's creation time to determine whether it can inherit a bot.
+A direct binding always wins. For an unbound child or fork, follow its parent
+(or its fork source when it has no parent) to the nearest binding. If **any**
+unbound thread on that path was created within that bot's retirement intervals,
+the thread stays plain, including after unretire. An older unbound child can
+still inherit its bot. Only a new root eligible for project-owner routing can
+default to a project owner, subject to the same creation-time check. Explicit
+bot starts continue to use the server-issued start token. Nesting cannot give
+a retired bot new work or detach work that inherits its identity.
+
+**Reading ownership from `bots_list`.** The RPC keeps every bot, its saved
+`mainThreadId`, and its durable `threadBindings` entries (`{threadId, botId}`).
+The CLI's `list --json` reports the first visible ordered root as its
+`mainThreadId`. The RPC supplies two more arrays for sidebar readers:
+
+- `retirementIntervals` replaces the draft `threadExclusions` ID list. Each
+  entry is `{botId, start, end}` in epoch milliseconds. A null end is open.
+  Both endpoints are inclusive because BB cannot order two events within a
+  millisecond. Unretiring closes the open row. Later retirements append rows.
+- `threadLineage` supplies `{id, parentThreadId, sourceThreadId, createdAt}` for
+  known unbound conversations that inherit a bot. These ancestry records
+  supply missing parent rows and fork-source links for
+  clients whose sidebar provides only `id`, `parentThreadId`, and `createdAt`.
+
+Start at the requested ID. Check for a binding before loading its row. Follow
+the live row's parent, then its source if it has no parent. Use the snapshot's
+source when the client lacks that field, and the snapshot row when an ancestor
+is unloaded. At the first binding, check the timestamps of all traversed
+unbound rows against that one bot's intervals. A blocked path, a cycle, or a
+path ending without a binding has no owner. Missing arrays from a server
+predating retirement default to empty. Refresh the snapshot on
+`project-bots-changed`.
+
+BB's synchronous configuration hook omits creation time. The plugin reads live
+ancestry on reload and before retirement, and observes creation and dispatch.
+If the hook sees an unbound thread with an unknown creation time and its
+candidate bot has retirement history, it withholds bot instructions and tools.
+First dispatch resolves the dated thread before first-turn configuration.
 
 The plugin never refuses native dispatch, so no live child is orphaned. Every
 conversation, desk included, still receives `bb thread tell`, gate wakes,

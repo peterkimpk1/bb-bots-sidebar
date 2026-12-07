@@ -2,9 +2,9 @@ import type { BbPluginApi, NewThreadRequest, PluginCliContext } from "@get-bb/pl
 import { z } from "zod";
 import type { BotMetadata, RetirementResult } from "../contract";
 import type { BotStore } from "./bot-store";
-import { listBotConversations } from "./bot-conversations";
+import { listBotConversations, listedOwners } from "./bot-conversations";
 import { conversationRoots, orderConversations } from "./conversation-order";
-import type { DeskReplaceResult, DeskService, DeskStatus } from "./desk-service";
+import type { DeskDeps, DeskReplaceResult, DeskService, DeskStatus } from "./desk-service";
 import type { DeskModel } from "./desk";
 import { refuseRetired } from "./retirement";
 
@@ -138,7 +138,7 @@ export function frameBotMessage(sender: Sender, message: string, options: { spaw
 
 export type SpawnHandoff = (bot: BotMetadata, request: { input: NewThreadRequest["input"]; parentThreadId: string; title?: string }) => Promise<{ threadId: string; projectId: string; nested: boolean }>;
 export type SetRetired = (botId: string, retired: boolean) => Promise<RetirementResult>;
-export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: (threadId: string, persist?: boolean) => Promise<string | null>, spawnHandoff: SpawnHandoff, desks: DeskService, setRetired: SetRetired) {
+export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: (threadId: string) => Promise<string | null>, spawnHandoff: SpawnHandoff, desks: DeskService, setRetired: SetRetired, lifecycle: DeskDeps["exclusive"]) {
   bb.cli.register({
     name: "bots", summary: "List bots, message them, and switch or replace their desk conversations",
     commands: [
@@ -206,8 +206,8 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
         const bot = recipient(store.list(), selector);
         // A retired bot refuses its desk (the default destination) and new
         // conversations; replies to its other live conversations still arrive.
-        if (options.spawn || !options.threadId || options.threadId === bot.mainThreadId) refuseRetired(bot);
         if (options.spawn) {
+          refuseRetired(bot);
           if (!ctx.threadId) throw new Error("--spawn must run inside a BB thread: the new conversation is nested under the invoking conversation.");
           ctx.signal?.throwIfAborted();
           const parent = await bb.sdk.threads.get({ threadId: ctx.threadId });
@@ -222,22 +222,26 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
           const where = created.nested ? `under ${ctx.threadId}` : `in its own project (not nested: BB only nests within the sender's project)`;
           return { exitCode: 0, stdout: options.json ? JSON.stringify(receipt) : `Spawned conversation ${created.threadId} for ${printable(bot.name)} (${bot.id}) ${where}. This confirms the handoff started, not a reply.` };
         }
-        const threadId = options.threadId ?? (await listBotConversations(bb, bot, resolveOwner)).roots[0]?.id;
-        if (!threadId) throw new Error("This bot has no visible conversation. Open one in the sidebar first, or choose a bound conversation with --thread.");
-        if (ctx.threadId === threadId) throw new Error("Cannot message the current conversation. Choose another bot or conversation.");
-        ctx.signal?.throwIfAborted();
-        const thread = await bb.sdk.threads.get({ threadId });
-        if (thread.archivedAt || thread.deletedAt) throw new Error("The target conversation is archived or deleted. Choose an active conversation with --thread.");
-        if (await resolveOwner(threadId, false) !== bot.id) throw new Error("The target conversation does not belong to this bot. Choose a bound conversation.");
         const sender = await resolveSender(ctx);
-        ctx.signal?.throwIfAborted();
-        const result = await bb.sdk.threads.send({
-          threadId, mode: "queue-if-active", ...(sender ? { senderThreadId: sender.threadId } : {}),
-          input: [{ type: "text", text: frameBotMessage(sender, message), mentions: [] }],
+        return await lifecycle(bot.id, async () => {
+          const current = store.require(bot.id);
+          if (!options.threadId || options.threadId === current.mainThreadId) refuseRetired(current);
+          const threadId = options.threadId ?? (await listBotConversations(bb, store, current)).roots[0]?.id;
+          if (!threadId) throw new Error("This bot has no visible conversation. Open one in the sidebar first, or choose a bound conversation with --thread.");
+          if (ctx.threadId === threadId) throw new Error("Cannot message the current conversation. Choose another bot or conversation.");
+          ctx.signal?.throwIfAborted();
+          const thread = await bb.sdk.threads.get({ threadId });
+          if (thread.archivedAt || thread.deletedAt) throw new Error("The target conversation is archived or deleted. Choose an active conversation with --thread.");
+          if (await resolveOwner(threadId) !== bot.id) throw new Error("The target conversation does not belong to this bot. Choose a bound conversation.");
+          ctx.signal?.throwIfAborted();
+          const result = await bb.sdk.threads.send({
+            threadId, mode: "queue-if-active", ...(sender ? { senderThreadId: sender.threadId } : {}),
+            input: [{ type: "text", text: frameBotMessage(sender, message), mentions: [] }],
+          });
+          const receipt = { botId: bot.id, threadId, delivery: result.delivery,
+            ...(result.delivery === "queued" ? { queuedMessageId: result.queuedMessage.id, waitingOn: result.queuedMessage.waitingOn } : {}) };
+          return { exitCode: 0, stdout: options.json ? JSON.stringify(receipt) : `${result.delivery === "queued" ? "Queued for" : "Sent to"} ${printable(bot.name)} (${bot.id}), conversation ${threadId}. This confirms delivery acceptance, not a reply.` };
         });
-        const receipt = { botId: bot.id, threadId, delivery: result.delivery,
-          ...(result.delivery === "queued" ? { queuedMessageId: result.queuedMessage.id, waitingOn: result.queuedMessage.waitingOn } : {}) };
-        return { exitCode: 0, stdout: options.json ? JSON.stringify(receipt) : `${result.delivery === "queued" ? "Queued for" : "Sent to"} ${printable(bot.name)} (${bot.id}), conversation ${threadId}. This confirms delivery acceptance, not a reply.` };
       } catch (error) { return { exitCode: 1, stderr: error instanceof Error ? error.message : String(error) }; }
     },
   });
@@ -252,22 +256,11 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
       threads.push(...page);
       if (page.length < 100) break;
     }
-    const byId = new Map(threads.map(thread => [thread.id, thread]));
-    const direct = new Map(store.bindings().map(binding => [binding.threadId, binding.botId]));
+    const owners = await listedOwners(bb, store, threads);
     const botRows = new Map<string, typeof threads>();
     for (const thread of threads) {
       if (thread.archivedAt || thread.deletedAt) continue;
-      let id: string | null = thread.id;
-      let owner: string | undefined;
-      const visited = new Set<string>();
-      while (id && !visited.has(id)) {
-        visited.add(id);
-        owner = direct.get(id);
-        if (owner) break;
-        const ancestor = byId.get(id);
-        if (!ancestor) { owner = await resolveOwner(id, false) ?? undefined; break; }
-        id = ancestor.parentThreadId ?? ancestor.sourceThreadId;
-      }
+      const owner = owners.get(thread.id);
       if (!owner) continue;
       if (thread.visibility !== "hidden") {
         const rows = botRows.get(owner) ?? []; rows.push(thread); botRows.set(owner, rows);
@@ -285,7 +278,7 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
     if (!ctx.threadId) return null;
     // Verify the invoking conversation exists; never accept a caller-supplied bot name.
     await bb.sdk.threads.get({ threadId: ctx.threadId });
-    const id = await resolveOwner(ctx.threadId, false);
+    const id = await resolveOwner(ctx.threadId);
     return { threadId: ctx.threadId, bot: id ? store.require(id) : null };
   }
 }
