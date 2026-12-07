@@ -369,7 +369,10 @@ and its state, avatar and desk status stay readable.
 A retired bot takes no new work. Each of these refuses with an error that names
 the bot and the date it retired:
 
-- `bb bots message`, with or without `--thread` or `--spawn`;
+- anything into its desk (its `mainThreadId`): `bb bots message` to the bot or
+  `--thread` to the desk, and native dispatch such as `bb thread tell`,
+  automations and gate wakes;
+- `bb bots message --spawn`;
 - new conversations: `conversation_create` (the bot's + and New conversation
   actions), `conversation_fork`, and `conversation_assign` (assigning or dropping
   a chat on it);
@@ -378,17 +381,21 @@ the bot and the date it retired:
 
 New conversations in a project it owns stay unassigned in Chats instead of
 defaulting to it; ownership and membership are unchanged. Children started under
-its existing conversations still belong to it. Messages sent from its
-conversations give a `bb thread tell` reply command, since `bb bots message` to
-it is refused. The sidebar leaves retired bots out of its bot list and the
+its existing conversations still belong to it.
+
+Its other existing conversations keep working, so no live child is orphaned:
+`bb bots message --thread <conversation>`, `bb thread tell`, gate wakes and
+automations still reach them. Messages sent from those conversations give a
+`bb thread tell` reply command for that conversation; messages from the desk
+give no reply command. The sidebar leaves retired bots out of its bot list and the
 assignment dialog; BB's own thread list still shows their conversations. @
 mentions still find a retired bot, marked Retired, without messaging guidance.
 
 Bots Sidebar creates and fires no check-ins or schedules of its own. Check-ins
 are automations that target a desk; pause or delete them separately.
 
-Retiring twice keeps the first date. Unretiring removes the field and restores
-messages, new conversations and desk changes. The RPC is `retirement_set`
+Retiring twice keeps the first date. Unretiring removes the field and reopens
+its desk, new conversations and desk changes. The RPC is `retirement_set`
 (`{botId, retired}`). Records written before retirement existed read as not
 retired. Unretire every bot before downgrading to a version without retirement:
 older versions reject a bot record that carries `retiredAt`.

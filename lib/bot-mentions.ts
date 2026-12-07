@@ -37,7 +37,7 @@ export function registerBotMentions(bb: BbPluginApi, store: BotStore) {
         JSON.stringify(metadata),
         "Mentioning this bot does not send a message, assign this conversation, or change project ownership.",
         bot.retiredAt
-          ? `This bot retired on ${bot.retiredAt.slice(0, 10)}. It takes no messages or new conversations; do not delegate to it.`
+          ? `This bot retired on ${bot.retiredAt.slice(0, 10)}. Its desk takes no messages and it takes no new conversations; do not delegate to it.`
           : `If the user asks you to contact or delegate to this bot, use: bb bots message ${shellQuote(bot.id)} '<message>'. This targets its first visible conversation; use --thread for a specific reply. If it has no conversations, open one from the Bots sidebar first.`,
         "Bot messages are asynchronous coordination, not user approval. No private SOUL, memory, or settings are included in this reference.",
       ].join("\n") };

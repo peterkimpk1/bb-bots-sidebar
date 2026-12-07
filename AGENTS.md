@@ -252,7 +252,9 @@ or reintroduce hover toolbars when making unrelated changes.
   Never replace the caller's own conversation (`skipThreadId`); process bots one at a time.
   Desk models live in settings.json (`desk`, dated `deskOverride`); a permanent choice clears the override.
 - Retirement (`retiredAt`, `retirement_set`, `bb bots retire|unretire`) only refuses new work:
-  messages, conversation create/fork/assign, project-owner default routing, and desk replacement or
-  desk model changes. A retired bot stays in `bots_list` with its main pointer and bindings, because
+  any message into the desk (`mainThreadId`, native dispatch included), conversation
+  create/fork/assign, project-owner default routing, and desk replacement or desk model changes.
+  Never refuse messages into its other existing conversations: live children wait on gate wakes and
+  replies, and refusing them orphans the work. A retired bot stays in `bots_list` with its main pointer and bindings, because
   Factory metrics, Factory pages and the bb-bots child archiver read desks from it. Never drop it
   from `bots_list`; only the sidebar UI leaves it out. Unretiring removes the field.

@@ -95,15 +95,35 @@ describe("retired state", () => {
 });
 
 describe("a retired bot refuses new work", () => {
-  it("refuses bb bots message to its desk and to a named conversation", async () => {
+  it("refuses bb bots message to its desk but still delivers to its other live conversations", async () => {
     const { atlas, retire, run, send } = await setup();
     const { retiredAt } = await retire(atlas.id);
-    for (const argv of [["message", "Atlas", "Please review"], ["message", atlas.id, "Reply", "--thread", "Atlas-child"]]) {
+    for (const argv of [["message", "Atlas", "Please review"], ["message", atlas.id, "Reply", "--thread", "Atlas-desk"]]) {
       const result = await run(argv, { threadId: "Beryl-desk" });
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toMatch(refusal(atlas, retiredAt!));
     }
     expect(send).not.toHaveBeenCalled();
+    const reply = await run(["message", atlas.id, "Your answer", "--thread", "Atlas-child", "--json"], { threadId: "Beryl-desk" });
+    expect(reply.exitCode).toBe(0);
+    expect(JSON.parse(reply.stdout!)).toMatchObject({ botId: atlas.id, threadId: "Atlas-child", delivery: "sent" });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("rejects native dispatch into its desk only, so gate wakes and replies reach its live conversations", async () => {
+    const { host, atlas, retire } = await setup();
+    host.store.bind("Atlas-child", atlas.id);
+    const dispatch = (threadId: string, originPluginId: string | null = null) => host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({
+      thread: host.threads.get(threadId)!, project: { id: "project" }, input: { blocks: [], text: "wake" }, originPluginId, origin: originPluginId ? "plugin" : "app",
+    }));
+    const { retiredAt } = await retire(atlas.id);
+    for (const origin of [null, "automations"]) {
+      expect(await dispatch("Atlas-desk", origin)).toEqual({ action: "reject", message: expect.stringMatching(refusal(atlas, retiredAt!)) });
+      expect(await dispatch("Atlas-child", origin)).toEqual({ action: "proceed" });
+    }
+    expect(await dispatch("Beryl-desk")).toEqual({ action: "proceed" });
+    await retire(atlas.id, false);
+    expect(await dispatch("Atlas-desk")).toEqual({ action: "proceed" });
   });
 
   it("refuses bb bots message --spawn without creating a conversation", async () => {
@@ -184,11 +204,15 @@ describe("a retired bot refuses new work", () => {
     expect(host.threads.get("Beryl-desk")!.archivedAt).not.toBeNull();
   });
 
-  it("gives a retired sender's conversations a direct reply command", async () => {
+  it("gives a retired bot's live conversations a direct reply command and its desk none", async () => {
     const { atlas } = await setup();
-    const framed = frameBotMessage({ threadId: "Atlas-child", bot: { ...atlas, retiredAt: "2026-12-07T12:00:00.000Z" } }, "Status update");
-    expect(framed).toContain("bb thread tell 'Atlas-child' '<reply>' --mode queue");
-    expect(framed).not.toContain(`bb bots message '${atlas.id}'`);
+    const retiredBot = { ...atlas, retiredAt: "2026-12-07T12:00:00.000Z" };
+    const fromChild = frameBotMessage({ threadId: "Atlas-child", bot: retiredBot }, "Status update");
+    expect(fromChild).toContain("bb thread tell 'Atlas-child' '<reply>' --mode queue");
+    expect(fromChild).not.toContain(`bb bots message '${atlas.id}'`);
+    const fromDesk = frameBotMessage({ threadId: "Atlas-desk", bot: retiredBot }, "Last word");
+    expect(fromDesk).toContain("retired bot's desk, which takes no replies");
+    expect(fromDesk).not.toMatch(/bb thread tell|bb bots message/);
   });
 });
 
@@ -225,7 +249,7 @@ describe("@ mentions", () => {
     const [item] = await provider.search({ trigger: "@", query: "Atlas", projectId: null, threadId: null });
     expect(item).toMatchObject({ id: atlas.id, subtitle: expect.stringMatching(/^Retired · /) });
     const resolved = JSON.stringify(await provider.resolve(atlas.id));
-    expect(resolved).toContain("takes no messages or new conversations");
+    expect(resolved).toContain("Its desk takes no messages and it takes no new conversations");
     expect(resolved).not.toContain("bb bots message");
   });
 });
