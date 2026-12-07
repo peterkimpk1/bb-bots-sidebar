@@ -11,15 +11,18 @@ export function isWorking(thread: PluginSidebarThread): boolean {
 export function conversationOwners(
   threads: readonly PluginSidebarThread[],
   bindings: readonly { threadId: string; botId: string }[],
-): Map<string, string> {
+) {
   const direct = new Map(bindings.map(({ threadId, botId }) => [threadId, botId]));
   const byId = new Map(threads.map(row => [row.id, row]));
   const owners = new Map<string, string>();
+  const missing = new Map<string, string>();
   for (const row of threads) {
     const result = threadOwnership(row.id, id => direct.get(id), id => byId.get(id));
-    if ("botId" in result && result.botId) owners.set(row.id, result.botId);
+    if ("botId" in result) {
+      if (result.botId) owners.set(row.id, result.botId);
+    } else if (!row.isArchived && !row.isHidden) missing.set(row.id, result.missing);
   }
-  return owners;
+  return { owners, missing };
 }
 
 function buildConversationTree(threads: readonly PluginSidebarThread[], mainThreadId: string | null, activeThreadId: string | null) {

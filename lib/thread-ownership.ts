@@ -1,3 +1,5 @@
+export const OWNER_BATCH_SIZE = 64;
+
 export interface OwnershipThread {
   id: string;
   parentThreadId: string | null;
@@ -26,4 +28,23 @@ export function threadOwnership(
     id = row.parentThreadId ?? row.sourceThreadId ?? null;
   }
   return { botId: null };
+}
+
+// Load only the missing suffix on each host read. Resolve once more from the
+// original row before returning, so a binding acquired during a read wins.
+export async function loadThreadOwner(
+  threadId: string,
+  binding: (id: string) => string | null | undefined,
+  rows: Map<string, OwnershipThread>,
+  load: (id: string) => Promise<OwnershipThread>,
+): Promise<string | null> {
+  const resolve = (id: string) => threadOwnership(id, binding, key => rows.get(key));
+  let result = resolve(threadId);
+  while ("missing" in result) {
+    const row = await load(result.missing);
+    rows.set(row.id, row);
+    result = resolve(row.id);
+    if ("botId" in result) result = resolve(threadId);
+  }
+  return result.botId;
 }
