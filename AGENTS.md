@@ -251,3 +251,8 @@ or reintroduce hover toolbars when making unrelated changes.
   token, places it first, and retargets automations through the `automations` plugin RPC.
   Never replace the caller's own conversation (`skipThreadId`); process bots one at a time.
   Desk models live in settings.json (`desk`, dated `deskOverride`); a permanent choice clears the override.
+- Retirement (`retiredAt`, `retirement_set`, `bb bots retire|unretire`) only refuses new work:
+  messages, conversation create/fork/assign, project-owner default routing, and desk replacement or
+  desk model changes. A retired bot stays in `bots_list` with its main pointer and bindings, because
+  Factory metrics, Factory pages and the bb-bots child archiver read desks from it. Never drop it
+  from `bots_list`; only the sidebar UI leaves it out. Unretiring removes the field.

@@ -1,0 +1,231 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import type { BotMetadata, RetirementResult } from "../contract";
+import { frameBotMessage } from "../lib/bots-cli";
+import { backend, PERSONAL_ID, project, request } from "./backend-fixture";
+
+const hosts: Awaited<ReturnType<typeof backend>>[] = [];
+afterEach(async () => { for (const host of hosts.splice(0)) await host.harness.lifecycle.dispose(); });
+
+type Listed = { bots: (BotMetadata & { retiredAt: string | null })[]; threadBindings: { threadId: string; botId: string }[] };
+const SOL = { providerId: "codex", model: "gpt-6.1-sol", reasoningLevel: "high" };
+
+// Atlas is the bot that retires: a desk with a live child, both bound to it.
+// Beryl stays active and sends from its own desk.
+async function setup() {
+  const host = await backend([project(), project("other")]); hosts.push(host);
+  const atlas = await host.create("Atlas"), beryl = await host.create("Beryl");
+  for (const bot of [atlas, beryl]) {
+    const desk = `${bot.name}-desk`;
+    host.threads.set(desk, makeThreadResponse({ id: desk, projectId: "project", createdAt: 1 }));
+    host.store.bind(desk, bot.id);
+    host.store.save({ ...host.store.require(bot.id), mainThreadId: desk, threadOrder: [desk] });
+  }
+  host.threads.set("Atlas-child", makeThreadResponse({ id: "Atlas-child", projectId: "project", parentThreadId: "Atlas-desk", createdAt: 2 }));
+  const send = vi.fn(async () => ({ ok: true as const, delivery: "sent" as const }));
+  host.harness.inspection.sdk.stub("threads.send", send);
+  host.harness.inspection.sdk.stub("plugins.callRpc", async () => { throw new Error("automations unavailable in this test"); });
+  host.harness.inspection.sdk.stub("threads.context", async () => ({ usage: { usedTokens: 1234, estimated: false, modelContextWindow: 200000 } }));
+  host.harness.inspection.sdk.stub("threads.defaultExecutionOptions", async () => ({ model: "running-model", reasoningLevel: "high", serviceTier: "default", permissionMode: "auto", source: "client/turn/requested" }));
+  // Resolve the harness on each call: host.reload() replaces it.
+  const call = (method: string, input: unknown) => host.harness.behavior.callRpc(method, input);
+  const run = (...args: Parameters<typeof host.harness.behavior.runCli>) => host.harness.behavior.runCli(...args);
+  const retire = async (botId: string, retired = true) => await call("retirement_set", { botId, retired }) as RetirementResult;
+  const list = async () => await call("bots_list", null) as Listed;
+  return { host, atlas: host.store.require(atlas.id), beryl: host.store.require(beryl.id), send, call, run, retire, list };
+}
+const refusal = (bot: { id: string; name: string }, retiredAt: string) => new RegExp(`${bot.name} \\(${bot.id}\\) retired on ${retiredAt.slice(0, 10)}`);
+
+describe("retired state", () => {
+  it("keeps a retired bot in bots_list with retiredAt, its main thread and its bindings", async () => {
+    const { atlas, beryl, retire, list } = await setup();
+    const before = await list();
+    const result = await retire(atlas.id);
+    expect(result).toMatchObject({ botId: atlas.id, name: "Atlas", changed: true });
+    expect(Date.parse(result.retiredAt!)).not.toBeNaN();
+    const after = await list();
+    expect(after.bots.map((bot) => [bot.id, bot.retiredAt])).toEqual([[atlas.id, result.retiredAt], [beryl.id, null]]);
+    expect(after.bots[0]).toMatchObject({ mainThreadId: "Atlas-desk", threadOrder: ["Atlas-desk"] });
+    expect(after.threadBindings).toEqual(before.threadBindings);
+    expect(after.threadBindings).toContainEqual({ threadId: "Atlas-desk", botId: atlas.id });
+  });
+
+  it("retires idempotently, keeps the first date, survives a reload, and unretires", async () => {
+    const { host, atlas, retire, list, run } = await setup();
+    const first = await retire(atlas.id);
+    const before = host.store.require(atlas.id);
+    expect(await retire(atlas.id)).toEqual({ ...first, changed: false });
+    expect(host.store.require(atlas.id)).toEqual(before);
+    await host.reload();
+    expect(host.store.require(atlas.id).retiredAt).toBe(first.retiredAt);
+    expect(JSON.parse((await run(["retire", "Atlas", "--json"])).stdout!)).toEqual({ ...first, changed: false });
+
+    expect(await retire(atlas.id, false)).toEqual({ botId: atlas.id, name: "Atlas", retiredAt: null, changed: true });
+    // Unretiring removes the field, so the record matches one written before retirement existed.
+    expect(host.store.require(atlas.id)).not.toHaveProperty("retiredAt");
+    expect((await list()).bots[0]!.retiredAt).toBeNull();
+    expect(await retire(atlas.id, false)).toMatchObject({ retiredAt: null, changed: false });
+  });
+
+  it("reads an old record without the field as not retired", async () => {
+    const { host, atlas, list, run } = await setup();
+    const { retiredAt: _absent, ...old } = host.store.require(atlas.id);
+    host.seedLegacy(old);
+    const raw = host.bb.storage.database().prepare("SELECT data FROM bots WHERE id = ?").get(atlas.id) as { data: string };
+    expect(JSON.parse(raw.data)).not.toHaveProperty("retiredAt");
+    expect((await run(["message", atlas.id, "Still active"])).exitCode).toBe(0);
+    await host.reload();
+    expect((await list()).bots.find((bot) => bot.id === atlas.id)!.retiredAt).toBeNull();
+    expect(JSON.parse((await run(["list", "--json"])).stdout!).bots[0].retiredAt).toBeNull();
+  });
+
+  it("keeps reads working: listing, desk status, state, avatars, and edits that keep the retired state", async () => {
+    const { host, atlas, retire, call, run } = await setup();
+    const { retiredAt } = await retire(atlas.id);
+    const listed = JSON.parse((await run(["list", "--json"])).stdout!).bots.find((bot: { id: string }) => bot.id === atlas.id);
+    expect(listed).toMatchObject({ id: atlas.id, retiredAt, mainThreadId: "Atlas-desk" });
+    expect((await run(["list"])).stdout).toContain(retiredAt!.slice(0, 10));
+    expect((await call("desk_status", null) as { bots: { botId: string; deskId: string }[] }).bots).toContainEqual(expect.objectContaining({ botId: atlas.id, deskId: "Atlas-desk" }));
+    expect(await call("state_read", { botId: atlas.id, file: "SOUL.md" })).toMatchObject({ content: "You are Atlas." });
+    expect((await call("bot_avatar_markup", { size: 24 }) as { avatars: { botId: string }[] }).avatars.map((avatar) => avatar.botId)).toContain(atlas.id);
+    const current = host.store.require(atlas.id);
+    await call("bot_update", { botId: atlas.id, name: "Atlas", role: "Retired chief", avatar: current.avatar, sectionId: null, linkedProjectIds: current.linkedProjectIds, soul: current.soul, expectedUpdatedAt: current.updatedAt, expectedStateHashes: current.stateHashes });
+    expect(host.store.require(atlas.id)).toMatchObject({ role: "Retired chief", retiredAt });
+  });
+});
+
+describe("a retired bot refuses new work", () => {
+  it("refuses bb bots message to its desk and to a named conversation", async () => {
+    const { atlas, retire, run, send } = await setup();
+    const { retiredAt } = await retire(atlas.id);
+    for (const argv of [["message", "Atlas", "Please review"], ["message", atlas.id, "Reply", "--thread", "Atlas-child"]]) {
+      const result = await run(argv, { threadId: "Beryl-desk" });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toMatch(refusal(atlas, retiredAt!));
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refuses bb bots message --spawn without creating a conversation", async () => {
+    const { host, atlas, retire, run } = await setup();
+    const { retiredAt } = await retire(atlas.id);
+    const result = await run(["message", "Atlas", "Take this over", "--spawn"], { threadId: "Beryl-desk" });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toMatch(refusal(atlas, retiredAt!));
+    expect(host.spawns).toHaveLength(0);
+  });
+
+  it("refuses conversation_create (the + and New conversation actions) without joining a project", async () => {
+    const { host, atlas, retire, call } = await setup();
+    const { retiredAt } = await retire(atlas.id);
+    for (const projectId of ["other", PERSONAL_ID]) {
+      await expect(call("conversation_create", { botId: atlas.id, request: request(projectId) })).rejects.toThrow(refusal(atlas, retiredAt!));
+    }
+    expect(host.spawns).toHaveLength(0);
+    expect(host.store.require(atlas.id).linkedProjectIds).toEqual(["project"]);
+  });
+
+  it("refuses conversation_fork from one of its conversations", async () => {
+    const { host, atlas, retire, call } = await setup();
+    host.threads.set("Atlas-desk", makeThreadResponse({ id: "Atlas-desk", projectId: "project", environmentId: "env-desk", createdAt: 1 }));
+    const { retiredAt } = await retire(atlas.id);
+    const fork = { ...request(), environment: { type: "reuse", environmentId: "env-desk" } };
+    await expect(call("conversation_fork", { botId: atlas.id, sourceThreadId: "Atlas-desk", request: fork })).rejects.toThrow(refusal(atlas, retiredAt!));
+    expect(host.harness.inspection.sdk.callsTo("threads.fork")).toHaveLength(0);
+  });
+
+  it("refuses conversation_assign, so no chat is dropped onto it", async () => {
+    const { host, atlas, retire, call } = await setup();
+    host.threads.set("chat", makeThreadResponse({ id: "chat", projectId: "other", createdAt: 3 }));
+    const { retiredAt } = await retire(atlas.id);
+    await expect(call("conversation_assign", { botId: atlas.id, threadId: "chat", placeFirst: false })).rejects.toThrow(refusal(atlas, retiredAt!));
+    expect(host.store.owner("chat")).toBeNull();
+    expect(host.store.require(atlas.id).linkedProjectIds).toEqual(["project"]);
+  });
+
+  it("stops routing new conversations in a project it owns", async () => {
+    const { host, atlas, retire, call } = await setup();
+    await call("state_apply", { botId: atlas.id, change: { target: "project", action: "own", projectId: "other" } });
+    await retire(atlas.id);
+    const thread = makeThreadResponse({ id: "new-chat", projectId: "other", status: "pending", originPluginId: null, createdAt: Date.now() + 1 });
+    host.threads.set(thread.id, thread);
+    expect((await host.harness.behavior.emitThreadEvent("thread.created", { thread })).errors).toEqual([]);
+    await host.harness.inspection.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread, project: { id: "other" }, input: { blocks: [], text: "hello" } }));
+    expect(host.store.owner(thread.id)).toBeNull();
+    // Ownership and existing conversations stay as they were.
+    expect(host.store.projectOwner("other")?.botId).toBe(atlas.id);
+    expect(host.store.owner("Atlas-desk")).toBe(atlas.id);
+  });
+
+  it("refuses desk_replace and its desk model switch before changing anything", async () => {
+    const { host, atlas, beryl, retire, call } = await setup();
+    const { retiredAt } = await retire(atlas.id);
+    for (const input of [{ botIds: [atlas.id] }, { botIds: [beryl.id, atlas.id], desk: SOL }, { botIds: [atlas.id], desk: SOL, until: new Date(Date.now() + 3600_000).toISOString() }]) {
+      await expect(call("desk_replace", input)).rejects.toThrow(refusal(atlas, retiredAt!));
+    }
+    expect(host.spawns).toHaveLength(0);
+    expect(host.harness.inspection.sdk.callsTo("threads.archive")).toHaveLength(0);
+    for (const bot of [atlas, beryl]) expect(host.store.require(bot.id).settings).toEqual({});
+    expect(host.threads.get("Atlas-desk")!.archivedAt).toBeNull();
+  });
+
+  it("refuses bb bots desk by name, and desk --all skips it", async () => {
+    const { host, atlas, beryl, retire, run } = await setup();
+    const { retiredAt } = await retire(atlas.id);
+    const named = await run(["desk", "Atlas", "--provider", "codex", "--model", "gpt-6.1-sol", "--reasoning", "high"]);
+    expect(named.exitCode).toBe(1);
+    expect(named.stderr).toMatch(refusal(atlas, retiredAt!));
+    expect(host.store.require(atlas.id).settings).toEqual({});
+    expect(host.spawns).toHaveLength(0);
+    const all = await run(["desk", "--all", "--json"]);
+    expect(all.exitCode).toBe(0);
+    expect(JSON.parse(all.stdout!).results.map((result: { botId: string }) => result.botId)).toEqual([beryl.id]);
+    expect(host.threads.get("Atlas-desk")!.archivedAt).toBeNull();
+    expect(host.threads.get("Beryl-desk")!.archivedAt).not.toBeNull();
+  });
+
+  it("gives a retired sender's conversations a direct reply command", async () => {
+    const { atlas } = await setup();
+    const framed = frameBotMessage({ threadId: "Atlas-child", bot: { ...atlas, retiredAt: "2026-12-07T12:00:00.000Z" } }, "Status update");
+    expect(framed).toContain("bb thread tell 'Atlas-child' '<reply>' --mode queue");
+    expect(framed).not.toContain(`bb bots message '${atlas.id}'`);
+  });
+});
+
+describe("unretire", () => {
+  it("restores messages, new conversations and desk replacement", async () => {
+    const { host, atlas, retire, call, run, send } = await setup();
+    await retire(atlas.id);
+    await retire(atlas.id, false);
+    expect((await run(["message", "Atlas", "Welcome back"], { threadId: "Beryl-desk" })).exitCode).toBe(0);
+    expect(send).toHaveBeenCalledOnce();
+    const created = await call("conversation_create", { botId: atlas.id, request: request() }) as { threadId: string };
+    expect(host.store.owner(created.threadId)).toBe(atlas.id);
+    const [result] = (await call("desk_replace", { botIds: [atlas.id] }) as { results: { error?: string; newDeskId: string | null }[] }).results;
+    expect(result!.error).toBeUndefined();
+    expect(result!.newDeskId).toBeTruthy();
+  });
+
+  it("goes through bb bots unretire as well", async () => {
+    const { atlas, run } = await setup();
+    expect((await run(["retire", atlas.id])).stdout).toMatch(/^Retired Atlas/);
+    expect((await run(["message", "Atlas", "Hi"], { threadId: "Beryl-desk" })).exitCode).toBe(1);
+    expect((await run(["unretire", "Atlas"])).stdout).toMatch(/^Unretired Atlas/);
+    expect((await run(["message", "Atlas", "Hi"], { threadId: "Beryl-desk" })).exitCode).toBe(0);
+    expect((await run(["unretire", "Atlas"])).stdout).toContain("is not retired");
+    for (const argv of [["retire"], ["retire", "Atlas", "Beryl"], ["retire", "missing"], ["unretire", "Atlas", "--all"]]) expect((await run(argv)).exitCode).toBe(1);
+  });
+});
+
+describe("@ mentions", () => {
+  it("still finds a retired bot but says it takes no work", async () => {
+    const { host, atlas, retire } = await setup();
+    await retire(atlas.id);
+    const provider = host.harness.inspection.registrations.mentionProviders.find((entry) => entry.id === "bots")!;
+    const [item] = await provider.search({ trigger: "@", query: "Atlas", projectId: null, threadId: null });
+    expect(item).toMatchObject({ id: atlas.id, subtitle: expect.stringMatching(/^Retired · /) });
+    const resolved = JSON.stringify(await provider.resolve(atlas.id));
+    expect(resolved).toContain("takes no messages or new conversations");
+    expect(resolved).not.toContain("bb bots message");
+  });
+});

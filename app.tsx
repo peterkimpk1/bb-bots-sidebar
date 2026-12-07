@@ -600,7 +600,11 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const navigate = useBbNavigate();
   const portalScope = usePortalScopeProps();
   const [conversation, setConversation] = useState<ConversationTarget | null>(null);
-  const { rpc, bots, hosts, sections, projects, threadBindings, warnings, personalProjectId, projectOwners, loaded, error, refresh } = useBotData();
+  const { rpc, bots: listedBots, hosts, sections, projects, threadBindings, warnings, personalProjectId, projectOwners, loaded, error, refresh } = useBotData();
+  // Retired bots stay in bots_list for other readers of their desks, but take no
+  // new work, so the sidebar leaves them out. Their bindings still keep their
+  // conversations out of Chats; BB's own thread list still shows them.
+  const bots = useMemo(() => listedBots.filter((bot) => !bot.retiredAt), [listedBots]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [assigning, setAssigning] = useState<PluginSidebarThread | null>(null);
   const [showOtherChats, setShowOtherChats] = useState(false);
@@ -705,7 +709,8 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   async function moveBot(botId: string, sectionId: string | null, beforeBotId: string | null) {
     const moved = bots.find((bot) => bot.id === botId); if (!moved) return;
     const groups = new Map<string | null, BotMetadata[]>();
-    for (const bot of bots) {
+    // bots_reorder places every bot, retired ones included.
+    for (const bot of listedBots) {
       if (bot.id === botId) continue;
       const group = groups.get(bot.sectionId) ?? []; group.push(bot); groups.set(bot.sectionId, group);
     }

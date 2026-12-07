@@ -6,6 +6,7 @@ import { nextTimestamp } from "./bot-store";
 import type { BotStartRequest } from "./handoff";
 import { conversationRoots, orderConversations } from "./conversation-order";
 import { ownedConversationProjectId } from "./worktree-launch";
+import { refuseRetired } from "./retirement";
 import { deskHandover, deskSettings, deskSettingsChange, deskStartRequest, deskTitle, effectiveDesk, type DeskModel, type DeskOverride, type DeskSource, type LiveChild } from "./desk";
 
 type ListedThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
@@ -199,7 +200,8 @@ export function createDeskService({ bb, store, prepare, personalProjectId, resol
 
   async function replace(request: DeskReplaceRequest): Promise<DeskReplaceResult[]> {
     const botIds = [...new Set(request.botIds)];
-    for (const botId of botIds) store.require(botId);
+    // A retired bot keeps its desk and desk model as they are.
+    for (const botId of botIds) refuseRetired(store.require(botId));
     const now = Date.now();
     // Validate the request once, before any bot changes.
     deskSettingsChange(request.desk, request.until, now);

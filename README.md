@@ -309,8 +309,9 @@ Messages use BB's native queue: idle conversations start a turn, busy conversati
 
 Listing exposes public bot metadata only and paginates at 100 bots maximum. Names must match exactly; use IDs for duplicate names. Quote messages (maximum 12,000 characters). Delivery receipts confirm acceptance, not task completion or a reply.
 
-`bb bots list` also shows **STATUS**, **VISIBILITY**, **OWNED PROJECTS**, and
-**JOINED PROJECTS** by name. Joined projects are memberships without ownership;
+`bb bots list` also shows **STATUS**, **VISIBILITY**, **OWNED PROJECTS**,
+**JOINED PROJECTS** by name, and **RETIRED** (the date it retired). JSON gives
+`retiredAt` as an ISO time or null. Joined projects are memberships without ownership;
 JSON includes both project IDs and names. The first column is the stable bot ID
 accepted by `bb bots message`. Activity aggregates all non-archived bot conversations,
 including inherited children and hidden conversations: waiting takes precedence over
@@ -350,6 +351,47 @@ project defaults. `--provider/--model/--reasoning` save `desk` and clear any
 override. Adding `--until` saves a temporary `deskOverride` instead. Without them, the
 current effective model is used. The same operations are available as the RPCs
 `desk_replace` (`{botIds, desk?, until?, skipThreadId?}`) and `desk_status`.
+
+### Retired bots
+
+```sh
+bb bots retire Chief       # or the bot ID; --json prints {botId, name, retiredAt, changed}
+bb bots unretire Chief
+```
+
+Retiring sets the bot's `retiredAt` to the current ISO time and changes nothing
+else. The bot stays in `bb bots list` and in the `bots_list` RPC, which returns
+`retiredAt` for every bot (null when active), with its `mainThreadId`, thread
+order and thread bindings unchanged. Tools that read its desk from `bots_list`
+keep treating it as a desk. Its conversations open, archive and pin as before,
+and its state, avatar and desk status stay readable.
+
+A retired bot takes no new work. Each of these refuses with an error that names
+the bot and the date it retired:
+
+- `bb bots message`, with or without `--thread` or `--spawn`;
+- new conversations: `conversation_create` (the bot's + and New conversation
+  actions), `conversation_fork`, and `conversation_assign` (assigning or dropping
+  a chat on it);
+- desk replacement and desk model switching: `bb bots desk` and `desk_replace`.
+  `bb bots desk --all` skips retired bots.
+
+New conversations in a project it owns stay unassigned in Chats instead of
+defaulting to it; ownership and membership are unchanged. Children started under
+its existing conversations still belong to it. Messages sent from its
+conversations give a `bb thread tell` reply command, since `bb bots message` to
+it is refused. The sidebar leaves retired bots out of its bot list and the
+assignment dialog; BB's own thread list still shows their conversations. @
+mentions still find a retired bot, marked Retired, without messaging guidance.
+
+Bots Sidebar creates and fires no check-ins or schedules of its own. Check-ins
+are automations that target a desk; pause or delete them separately.
+
+Retiring twice keeps the first date. Unretiring removes the field and restores
+messages, new conversations and desk changes. The RPC is `retirement_set`
+(`{botId, retired}`). Records written before retirement existed read as not
+retired. Unretire every bot before downgrading to a version without retirement:
+older versions reject a bot record that carries `retiredAt`.
 
 Incoming bot messages use BB's native attributed, expandable agent-message row
 and sender-conversation link. Inside it, a **🤖 Bot message · Name** heading and

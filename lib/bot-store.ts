@@ -124,6 +124,8 @@ export function createBotStore(bb: BbPluginApi) {
         // Treat the claim's entire millisecond conservatively: a pre-existing
         // pending thread can share its timestamp with the ownership change.
         if (!project || createdAt <= project.assignedAt) return null;
+        // A retired owner takes no new conversations; the thread stays in Chats.
+        if (get(project.botId)?.retiredAt) return null;
         bind(threadId, project.botId);
         return project.botId;
       }).immediate();

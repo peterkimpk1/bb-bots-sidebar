@@ -8,6 +8,9 @@ import { deskModelInputSchema } from "./lib/desk";
 import { MEMORY_MAX_CHARS, MEMORY_LIMIT_ERROR } from "./lib/memory-limit";
 
 const id = z.string().min(1);
+// When the bot retired, or null. Records written before retirement existed
+// lack the field, and unretiring removes it, so both read as not retired.
+const retiredAtSchema = z.iso.datetime({ offset: true }).nullable();
 export const avatarSchema = z.object({
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
   shape: z.enum(AVATAR_SHAPE_IDS),
@@ -24,6 +27,7 @@ export const metadataSchema = z.object({
   mainThreadId: id.nullable(), hiddenUntilActivity: z.boolean(), hiddenAt: z.number().nullable(),
   threadOrder: z.array(id).optional(),
   launchPreset: launchPresetSchema.nullable().optional(),
+  retiredAt: retiredAtSchema.optional(),
   sectionId: id.nullable(), order: z.number().int().nonnegative(),
   // agents and its hash are archived compatibility data, never injected or editable.
   // Keep the old read limit so oversized existing memory can be read and condensed.
@@ -31,6 +35,11 @@ export const metadataSchema = z.object({
   stateHashes: stateHashesSchema, updatedAt: z.number(), legacyProjectId: id.nullable(),
 }).strict();
 export type BotMetadata = z.infer<typeof metadataSchema>;
+// bots_list states retirement on every bot. A retired bot stays listed with its
+// main thread and bindings, because other readers treat its desk as a desk.
+export const listedBotSchema = metadataSchema.extend({ retiredAt: retiredAtSchema.default(null) }).strict();
+export const retirementResultSchema = z.object({ botId: id, name: z.string(), retiredAt: retiredAtSchema, changed: z.boolean() }).strict();
+export type RetirementResult = z.infer<typeof retirementResultSchema>;
 export const sectionSchema = z.object({ id, name: z.string().min(1).max(80), order: z.number().int().nonnegative() }).strict();
 export type BotSection = z.infer<typeof sectionSchema>;
 const hostSchema = z.object({ id, name: z.string(), connected: z.boolean() }).strict();
@@ -111,7 +120,7 @@ export const deskStatusSchema = z.object({
 export type DeskStatusEntry = z.infer<typeof deskStatusSchema>;
 
 export const rpcContract = defineRpcContract({
-  bots_list: { input: z.null(), output: z.object({ bots: z.array(metadataSchema), hosts: z.array(hostSchema), sections: z.array(sectionSchema), projects: z.array(projectSchema), threadBindings: z.array(z.object({ threadId: id, botId: id }).strict()), warnings: z.array(z.string()), personalProjectId: id, projectOwners: z.array(projectOwnerSchema).optional() }).strict() },
+  bots_list: { input: z.null(), output: z.object({ bots: z.array(listedBotSchema), hosts: z.array(hostSchema), sections: z.array(sectionSchema), projects: z.array(projectSchema), threadBindings: z.array(z.object({ threadId: id, botId: id }).strict()), warnings: z.array(z.string()), personalProjectId: id, projectOwners: z.array(projectOwnerSchema).optional() }).strict() },
   project_browse: { input: projectBrowseInputSchema, output: projectBrowseOutputSchema },
   project_create: { input: projectCreateInputSchema, output: projectSchema },
   bot_create: { input: z.object({ ...editFields, hostId: id, launchPreset: launchPresetSchema.nullable().optional() }).strict(), output: metadataSchema },
@@ -124,6 +133,7 @@ export const rpcContract = defineRpcContract({
   bot_delete: { input: z.object({ botId: id, confirmName: z.string() }).strict(), output: z.object({ ok: z.literal(true), unboundThreads: z.number().int().nonnegative() }).strict() },
   section_delete: { input: z.object({ sectionId: id }).strict(), output: z.object({ ok: z.literal(true) }).strict() },
   visibility_set: { input: z.object({ botId: id, hiddenUntilActivity: z.boolean() }).strict(), output: metadataSchema },
+  retirement_set: { input: z.object({ botId: id, retired: z.boolean() }).strict(), output: retirementResultSchema },
   main_set: { input: z.object({ botId: id, threadId: id }).strict(), output: metadataSchema },
   conversation_create: { input: z.object({ botId: id, request: newThreadRequestSchema, makeMain: z.boolean().optional() }).strict(), output: z.object({ threadId: id }).strict() },
   conversation_fork: { input: z.object({ botId: id, sourceThreadId: id, request: newThreadRequestSchema }).strict(), output: z.object({ threadId: id }).strict() },
