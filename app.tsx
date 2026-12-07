@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { DragEvent, PointerEvent as ReactPointerEvent, ReactElement } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
+import { useConversationOwners } from "./hooks/use-conversation-owners";
 import { useConversationDrop } from "./hooks/use-conversation-drop";
 import { useConversationReorder } from "./hooks/use-conversation-reorder";
 import { threadActionTarget } from "./lib/thread-action-target";
@@ -25,7 +26,7 @@ import type {
   PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
 import type { BotAvatar, BotMetadata, BotSection, ProjectOwner, rpcContract } from "./contract";
-import { orderedBotConversationTree, conversationOwners, conversationTree } from "./lib/conversations";
+import { orderedBotConversationTree, conversationTree } from "./lib/conversations";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -600,7 +601,11 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const navigate = useBbNavigate();
   const portalScope = usePortalScopeProps();
   const [conversation, setConversation] = useState<ConversationTarget | null>(null);
-  const { rpc, bots, hosts, sections, projects, threadBindings, warnings, personalProjectId, projectOwners, loaded, error, refresh } = useBotData();
+  const { rpc, bots: listedBots, hosts, sections, projects, threadBindings, warnings, personalProjectId, projectOwners, loaded, error, refresh } = useBotData();
+  // Retired bots stay in bots_list for other readers of their desks, but take no
+  // new work, so the sidebar leaves them out. Their bindings still keep their
+  // conversations out of Chats; BB's own thread list still shows them.
+  const bots = useMemo(() => listedBots.filter((bot) => !bot.retiredAt), [listedBots]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [assigning, setAssigning] = useState<PluginSidebarThread | null>(null);
   const [showOtherChats, setShowOtherChats] = useState(false);
@@ -639,7 +644,11 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
     void refresh();
   }, [projectCatalog, refresh]);
   const wakeups = useRef(new Set<string>());
-  const owners = useMemo(() => conversationOwners(sidebar.threads, threadBindings), [sidebar.threads, threadBindings]);
+  const lookupOwners = useCallback((threadIds: string[]) => rpc.call("conversation_owners", { threadIds }), [rpc]);
+  const { owners, pending: pendingOwners, error: ownerError } = useConversationOwners(sidebar.threads, threadBindings, loaded, lookupOwners);
+  useEffect(() => {
+    if (assigning && owners.has(assigning.id)) setAssigning(null);
+  }, [assigning, owners]);
   const assignmentRequests = useRef(new Set<string>());
   const conversationDrop = useConversationDrop((thread, value) => {
     const { botId, placeFirst } = JSON.parse(value) as { botId: string; placeFirst: boolean };
@@ -687,6 +696,7 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   }
 
   async function assignConversation(thread: PluginSidebarThread, botId: string, placeFirst?: boolean) {
+    if (pendingOwners.has(thread.id)) throw new Error("Conversation ownership is still being checked.");
     if (owners.has(thread.id)) throw new Error("This conversation has already been assigned. Refresh and try again.");
     if (assignmentRequests.current.has(thread.id)) throw new Error("This conversation is already being assigned.");
     assignmentRequests.current.add(thread.id);
@@ -705,7 +715,8 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   async function moveBot(botId: string, sectionId: string | null, beforeBotId: string | null) {
     const moved = bots.find((bot) => bot.id === botId); if (!moved) return;
     const groups = new Map<string | null, BotMetadata[]>();
-    for (const bot of bots) {
+    // bots_reorder places every bot, retired ones included.
+    for (const bot of listedBots) {
       if (bot.id === botId) continue;
       const group = groups.get(bot.sectionId) ?? []; group.push(bot); groups.set(bot.sectionId, group);
     }
@@ -808,9 +819,9 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   }
 
   const chatsTree = useMemo(() => conversationTree(
-    sidebar.threads.filter((thread) => !owners.has(thread.id)),
+    sidebar.threads.filter((thread) => !owners.has(thread.id) && !pendingOwners.has(thread.id)),
     null, activeThreadId, 8,
-  ), [sidebar.threads, owners, activeThreadId]);
+  ), [sidebar.threads, owners, pendingOwners, activeThreadId]);
   const renderChat = (thread: PluginSidebarThread) => <RecentRow key={thread.id} thread={thread} childrenByParent={chatsTree.childrenByParent} activePath={chatsTree.activePath} navigate={navigate} activeThreadId={activeThreadId} onNavigate={onNavigate} onAssign={setAssigning} onConversationDrag={(row, event) => { if (!owners.has(row.id) && !assignmentRequests.current.has(row.id)) conversationDrop.begin(row, event); }} draggingThreadId={conversationDrop.drag?.threadId ?? null} />;
   return (
     <TooltipProvider>
@@ -827,6 +838,7 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
             <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={() => { setAddingSection(false); setCreatingProject(true); }}>Project</DropdownMenu.Item>
           </DropdownMenu.Content></DropdownMenu.Portal></DropdownMenu.Root>
         </div>
+        {ownerError ? <p role="alert" className="px-2 py-3 text-xs text-destructive">Could not resolve conversation ownership. {ownerError} <button type="button" onClick={() => void refresh()}>Retry</button></p> : null}
         {addingSection ? <form className="mb-2 flex gap-1 px-1.5" onSubmit={(event) => event.preventDefault()}><Input autoFocus className="h-7 min-w-0 text-xs" aria-label="Section name" value={sectionName} maxLength={80} onChange={(event) => setSectionName(event.target.value)} placeholder="Section name" /><Button type="button" size="sm" className="h-7 px-2" disabled={!sectionName.trim() || sectionPending} onClick={() => run(addSection)}>Add</Button><button type="button" className="px-1 text-xs text-muted-foreground" aria-label="Cancel section creation" disabled={sectionPending} onClick={() => setAddingSection(false)}>Cancel</button></form> : null}
         <div className="space-y-2">
           {sectionGroups.map((section) => <section key={section.id ?? "unassigned"} className="bot-section rounded-md" data-section-id={section.id ?? "unassigned"} onDragOver={(event) => { if (draggedBotId) event.preventDefault(); }} onDrop={(event) => { event.preventDefault(); if (draggedBotId) run(() => moveBot(draggedBotId, section.id, null)); setDraggedBotId(null); }}>
@@ -874,7 +886,7 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
           <button type="button" className="h-5 rounded px-1.5 text-[9px] text-muted-foreground hover:bg-state-hover" aria-pressed={showHidden} onClick={() => setShowHidden((current) => !current)}>{hiddenBots.length} hidden</button>
         </div> : null}
       </div>
-      <ResizableChats activeChatId={activeThreadId && !owners.has(activeThreadId) ? activeThreadId : null} onNewChat={() => {
+      <ResizableChats activeChatId={activeThreadId && !owners.has(activeThreadId) && !pendingOwners.has(activeThreadId) ? activeThreadId : null} onNewChat={() => {
         navigate.toCompose({ ...(personalProjectId ? { projectId: personalProjectId } : {}), focusPrompt: true });
         onNavigate();
       }}>
@@ -886,7 +898,7 @@ function BotsSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
       {editingSection ? <RenameConversationDialog title={editingSection.name} heading="Rename section" description="Choose the section name shown in the sidebar." onClose={() => setEditingSection(null)} onSave={async (name) => {
         await rpc.call("section_update", { sectionId: editingSection.id, name }); refresh();
       }} /> : null}
-      {assigning ? <AssignConversationDialog bots={bots} title={assigning.title ?? assigning.titleFallback ?? "Untitled conversation"} onClose={() => setAssigning(null)} onAssign={async (botId) => {
+      {assigning && !pendingOwners.has(assigning.id) && !owners.has(assigning.id) ? <AssignConversationDialog bots={bots} title={assigning.title ?? assigning.titleFallback ?? "Untitled conversation"} onClose={() => setAssigning(null)} onAssign={async (botId) => {
         await assignConversation(assigning, botId);
       }} /> : null}
       {conversation ? <ConversationDialog target={conversation} onClose={() => setConversation(null)} onCreate={async (request) => {

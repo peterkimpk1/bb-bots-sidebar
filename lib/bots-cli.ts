@@ -1,17 +1,20 @@
 import type { BbPluginApi, NewThreadRequest, PluginCliContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type { BotMetadata } from "../contract";
+import type { BotMetadata, RetirementResult } from "../contract";
 import type { BotStore } from "./bot-store";
-import { listBotConversations } from "./bot-conversations";
+import { listBotConversations, listedOwners } from "./bot-conversations";
 import { conversationRoots, orderConversations } from "./conversation-order";
-import type { DeskReplaceResult, DeskService, DeskStatus } from "./desk-service";
+import type { DeskDeps, DeskReplaceResult, DeskService, DeskStatus } from "./desk-service";
 import type { DeskModel } from "./desk";
+import { refuseRetired, reportedDeskId } from "./retirement";
 
 const USAGE = `bb bots list [--json] [--limit 1-100] [--offset N]
 bb bots message <bot-id-or-exact-name> <message> [--thread <conversation-id>] [--json]
 bb bots message <bot-id-or-exact-name> <message> --spawn [--title <text>] [--json]
 bb bots desk <bot-id-or-exact-name...> | --all [--provider <id> --model <id> --reasoning <level> [--tier <tier>]] [--until <ISO time>] [--json]
 bb bots desk-status [--json]
+bb bots retire <bot-id-or-exact-name> [--json]
+bb bots unretire <bot-id-or-exact-name> [--json]
 
 Messages go to the bot's first conversation by default and queue while it is busy.
 --thread targets a conversation belonging to that bot (for replies).
@@ -27,14 +30,20 @@ model, live child conversations moved under it, the old desk archived, and
 automations that targeted it retargeted. --provider/--model/--reasoning save the
 bot's desk model first; with --until they save a temporary override that ends at
 that time. Without them the current desk model is kept. The invoking
-conversation is never replaced. desk-status shows each desk's model and size.`;
+conversation is never replaced. desk-status shows each desk's model and size.
+
+retire keeps a bot in bb bots list and bots_list with its conversations.
+bb bots message refuses its desk and --spawn, new conversations and desk
+changes are refused, and desk --all skips it. --thread to its other live
+conversations still delivers, and native messages reach all of them. Retiring
+twice keeps the first date. unretire restores it.`;
 const MESSAGE_MAX_CHARS = 12000;
 const TITLE_MAX_CHARS = 200;
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const printable = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 
-type Command = "list" | "message" | "desk" | "desk-status";
-const COMMANDS: readonly Command[] = ["list", "message", "desk", "desk-status"];
+type Command = "list" | "message" | "desk" | "desk-status" | "retire" | "unretire";
+const COMMANDS: readonly Command[] = ["list", "message", "desk", "desk-status", "retire", "unretire"];
 const DESK_VALUES = { "--provider": "providerId", "--model": "model", "--reasoning": "reasoningLevel", "--tier": "serviceTier", "--until": "until" } as const;
 type Options = { command: Command; json: boolean; limit: number; offset: number; threadId?: string; spawn: boolean; title?: string; all: boolean; desk: Partial<Record<(typeof DESK_VALUES)[keyof typeof DESK_VALUES], string>>; positional: string[] };
 function parse(argv: string[]): Options | null {
@@ -85,6 +94,7 @@ function parse(argv: string[]): Options | null {
     if (until && !z.iso.datetime({ offset: true }).safeParse(until).success) throw new Error("--until must be an ISO time with a zone, for example 2026-10-28T03:00:00Z");
   }
   if (command === "message" && options.positional.length !== 2) throw new Error(`Supply one bot and one quoted message\n${USAGE}`);
+  if ((command === "retire" || command === "unretire") && options.positional.length !== 1) throw new Error(`Supply one bot\n${USAGE}`);
   if (options.spawn && options.threadId) throw new Error("--spawn creates a new conversation; it cannot be combined with --thread");
   if (options.title && !options.spawn) throw new Error("--title only applies with --spawn");
   return options;
@@ -105,7 +115,10 @@ export function frameBotMessage(sender: Sender, message: string, options: { spaw
   const from = sender?.bot
     ? `bot ${JSON.stringify(sender.bot.name)} (bot ID: ${JSON.stringify(sender.bot.id)}, conversation: ${JSON.stringify(sender.threadId)})`
     : sender ? `an agent in conversation ${JSON.stringify(sender.threadId)}` : "a CLI caller with no identified sender conversation";
-  const reply = sender?.bot
+  // A retired bot's live conversations take replies directly. Its desk gets no
+  // reply address, so agents route no new work to it.
+  const retiredDesk = Boolean(sender?.bot?.retiredAt) && sender?.bot?.mainThreadId === sender?.threadId;
+  const reply = retiredDesk ? null : sender?.bot && !sender.bot.retiredAt
     ? `bb bots message ${shellQuote(sender.bot.id)} '<reply>' --thread ${shellQuote(sender.threadId)}`
     : sender ? `bb thread tell ${shellQuote(sender.threadId)} '<reply>' --mode queue` : null;
   return [
@@ -118,13 +131,14 @@ export function frameBotMessage(sender: Sender, message: string, options: { spaw
     "This message is visible to the user in this conversation when delivered.",
     ...(options.spawned ? ["This conversation was opened for this handoff from the sender's conversation; continue the delegated work here."] : []),
     "",
-    reply ? `If a reply or action is needed, handle it. Reply to the sender's conversation with:\n\n    ${reply}\n` : "No automatic reply address was supplied.",
+    reply ? `If a reply or action is needed, handle it. Reply to the sender's conversation with:\n\n    ${reply}\n` : retiredDesk ? "The sender is a retired bot's desk; no reply address is given." : "No automatic reply address was supplied.",
     "Replies arrive asynchronously on a later turn, not as a live back-and-forth. For an FYI, it is fine to stay silent; do not reply just to acknowledge receipt.",
   ].join("\n");
 }
 
 export type SpawnHandoff = (bot: BotMetadata, request: { input: NewThreadRequest["input"]; parentThreadId: string; title?: string }) => Promise<{ threadId: string; projectId: string; nested: boolean }>;
-export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: (threadId: string, persist?: boolean) => Promise<string | null>, spawnHandoff: SpawnHandoff, desks: DeskService) {
+export type SetRetired = (botId: string, retired: boolean) => Promise<RetirementResult>;
+export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: (threadId: string) => Promise<string | null>, spawnHandoff: SpawnHandoff, desks: DeskService, setRetired: SetRetired, lifecycle: DeskDeps["exclusive"]) {
   bb.cli.register({
     name: "bots", summary: "List bots, message them, and switch or replace their desk conversations",
     commands: [
@@ -132,6 +146,8 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
       { name: "message", summary: "Message a bot's first conversation, reply to one of its conversations, or --spawn a new child conversation for it; queues while busy", usage: "bb bots message <bot-id-or-exact-name> <message> [--thread <conversation-id> | --spawn [--title <text>]] [--json]" },
       { name: "desk", summary: "Replace bots' desks with fresh ones, optionally switching the desk model (permanently, or --until a time)", usage: "bb bots desk <bot-id-or-exact-name...> | --all [--provider <id> --model <id> --reasoning <level> [--tier <tier>]] [--until <ISO time>] [--json]" },
       { name: "desk-status", summary: "Show each bot's desk, the model it runs, its context size, live child conversations and saved desk model", usage: "bb bots desk-status [--json]" },
+      { name: "retire", summary: "Retire a bot: it stays listed with its conversations, but bb bots message to its desk, new conversations and desk changes are refused", usage: "bb bots retire <bot-id-or-exact-name> [--json]" },
+      { name: "unretire", summary: "Restore a retired bot so bb bots message to its desk, new conversations and desk changes work again", usage: "bb bots unretire <bot-id-or-exact-name> [--json]" },
     ],
     async run(argv, ctx) {
       try {
@@ -141,9 +157,15 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
           const bots = await desks.status();
           return { exitCode: 0, stdout: options.json ? JSON.stringify({ bots }) : formatDeskStatus(bots) };
         }
+        if (options.command === "retire" || options.command === "unretire") {
+          const bot = recipient(store.list(), options.positional[0]!);
+          ctx.signal?.throwIfAborted();
+          const result = await setRetired(bot.id, options.command === "retire");
+          return { exitCode: 0, stdout: options.json ? JSON.stringify(result) : formatRetirement(result) };
+        }
         if (options.command === "desk") {
           const all = store.list();
-          const botIds = options.all ? all.map((bot) => bot.id) : options.positional.map((selector) => recipient(all, selector).id);
+          const botIds = options.all ? all.filter((bot) => !bot.retiredAt).map((bot) => bot.id) : options.positional.map((selector) => recipient(all, selector).id);
           if (botIds.length > 20) throw new Error("Replace at most 20 desks at a time");
           const { providerId, model, reasoningLevel, serviceTier, until } = options.desk;
           const desk: DeskModel | undefined = providerId && model && reasoningLevel ? { providerId, model, reasoningLevel, ...(serviceTier ? { serviceTier } : {}) } : undefined;
@@ -153,25 +175,26 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
           return { exitCode: failed ? 1 : 0, stdout: options.json ? JSON.stringify({ results }) : formatDeskResults(results, (id) => store.get(id)?.name ?? id) };
         }
         if (options.command === "list") {
-          const all = store.list();
           const { activity, firstThreads } = await listActivity(ctx);
           const projects = new Map((await bb.sdk.projects.list()).map(project => [project.id, project.name]));
+          const all = store.list();
           const bots = all.slice(options.offset, options.offset + options.limit).map((bot) => {
             const owned = new Set(store.ownedProjects(bot.id));
             const project = (id: string) => ({ id, name: projects.get(id) ?? "Unavailable project" });
             return ({
-            id: bot.id, name: bot.name, role: bot.role, mainThreadId: firstThreads.get(bot.id) ?? null,
+            id: bot.id, name: bot.name, role: bot.role, mainThreadId: reportedDeskId(bot, firstThreads.get(bot.id)),
             linkedProjectCount: bot.linkedProjectIds.length, ownedProjectCount: store.ownedProjects(bot.id).length,
             hidden: bot.hiddenUntilActivity, visibility: bot.hiddenUntilActivity ? "hidden" : "visible",
             status: activity.get(bot.id) ?? "idle",
             ownedProjects: [...owned].map(project),
             joinedProjects: bot.linkedProjectIds.filter(id => !owned.has(id)).map(project),
+            retiredAt: bot.retiredAt ?? null,
           }); });
           const nextOffset = options.offset + bots.length < all.length ? options.offset + bots.length : null;
           const value = { bots, total: all.length, nextOffset };
           return { exitCode: 0, stdout: options.json ? JSON.stringify(value) : [
-            "BOT ID (MESSAGE TARGET)\tNAME\tSTATUS\tVISIBILITY\tOWNED PROJECTS\tJOINED PROJECTS\tROLE\tFIRST CONVERSATION",
-            ...bots.map((bot) => [bot.id, printable(bot.name), bot.status, bot.visibility, bot.ownedProjects.map(p => printable(p.name)).join(", ") || "—", bot.joinedProjects.map(p => printable(p.name)).join(", ") || "—", printable(bot.role), bot.mainThreadId ?? "No conversations"].join("\t")),
+            "BOT ID (MESSAGE TARGET)\tNAME\tSTATUS\tVISIBILITY\tOWNED PROJECTS\tJOINED PROJECTS\tROLE\tDESK CONVERSATION\tRETIRED",
+            ...bots.map((bot) => [bot.id, printable(bot.name), bot.status, bot.visibility, bot.ownedProjects.map(p => printable(p.name)).join(", ") || "—", bot.joinedProjects.map(p => printable(p.name)).join(", ") || "—", printable(bot.role), bot.mainThreadId ?? "No desk", bot.retiredAt?.slice(0, 10) ?? "—"].join("\t")),
             ...(nextOffset !== null ? [`More bots: bb bots list --offset ${nextOffset} --limit ${options.limit}`] : []),
             `${bots.length} shown; ${all.length} total.`,
             'Message: bb bots message <bot-id> "Your message"',
@@ -181,7 +204,10 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
         const message = raw.trim();
         if (!message || message.length > MESSAGE_MAX_CHARS) throw new Error(`Message must contain 1-${MESSAGE_MAX_CHARS} characters`);
         const bot = recipient(store.list(), selector);
+        // A retired bot refuses its desk (the default destination) and new
+        // conversations; replies to its other live conversations still arrive.
         if (options.spawn) {
+          refuseRetired(bot);
           if (!ctx.threadId) throw new Error("--spawn must run inside a BB thread: the new conversation is nested under the invoking conversation.");
           ctx.signal?.throwIfAborted();
           const parent = await bb.sdk.threads.get({ threadId: ctx.threadId });
@@ -196,22 +222,26 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
           const where = created.nested ? `under ${ctx.threadId}` : `in its own project (not nested: BB only nests within the sender's project)`;
           return { exitCode: 0, stdout: options.json ? JSON.stringify(receipt) : `Spawned conversation ${created.threadId} for ${printable(bot.name)} (${bot.id}) ${where}. This confirms the handoff started, not a reply.` };
         }
-        const threadId = options.threadId ?? (await listBotConversations(bb, bot, resolveOwner)).roots[0]?.id;
-        if (!threadId) throw new Error("This bot has no visible conversation. Open one in the sidebar first, or choose a bound conversation with --thread.");
-        if (ctx.threadId === threadId) throw new Error("Cannot message the current conversation. Choose another bot or conversation.");
-        ctx.signal?.throwIfAborted();
-        const thread = await bb.sdk.threads.get({ threadId });
-        if (thread.archivedAt || thread.deletedAt) throw new Error("The target conversation is archived or deleted. Choose an active conversation with --thread.");
-        if (await resolveOwner(threadId, false) !== bot.id) throw new Error("The target conversation does not belong to this bot. Choose a bound conversation.");
         const sender = await resolveSender(ctx);
-        ctx.signal?.throwIfAborted();
-        const result = await bb.sdk.threads.send({
-          threadId, mode: "queue-if-active", ...(sender ? { senderThreadId: sender.threadId } : {}),
-          input: [{ type: "text", text: frameBotMessage(sender, message), mentions: [] }],
+        return await lifecycle(bot.id, async () => {
+          const current = store.require(bot.id);
+          if (!options.threadId || options.threadId === current.mainThreadId) refuseRetired(current);
+          const threadId = options.threadId ?? (await listBotConversations(bb, store, current)).roots[0]?.id;
+          if (!threadId) throw new Error("This bot has no visible conversation. Open one in the sidebar first, or choose a bound conversation with --thread.");
+          if (ctx.threadId === threadId) throw new Error("Cannot message the current conversation. Choose another bot or conversation.");
+          ctx.signal?.throwIfAborted();
+          const thread = await bb.sdk.threads.get({ threadId });
+          if (thread.archivedAt || thread.deletedAt) throw new Error("The target conversation is archived or deleted. Choose an active conversation with --thread.");
+          if (await resolveOwner(threadId) !== bot.id) throw new Error("The target conversation does not belong to this bot. Choose a bound conversation.");
+          ctx.signal?.throwIfAborted();
+          const result = await bb.sdk.threads.send({
+            threadId, mode: "queue-if-active", ...(sender ? { senderThreadId: sender.threadId } : {}),
+            input: [{ type: "text", text: frameBotMessage(sender, message), mentions: [] }],
+          });
+          const receipt = { botId: bot.id, threadId, delivery: result.delivery,
+            ...(result.delivery === "queued" ? { queuedMessageId: result.queuedMessage.id, waitingOn: result.queuedMessage.waitingOn } : {}) };
+          return { exitCode: 0, stdout: options.json ? JSON.stringify(receipt) : `${result.delivery === "queued" ? "Queued for" : "Sent to"} ${printable(bot.name)} (${bot.id}), conversation ${threadId}. This confirms delivery acceptance, not a reply.` };
         });
-        const receipt = { botId: bot.id, threadId, delivery: result.delivery,
-          ...(result.delivery === "queued" ? { queuedMessageId: result.queuedMessage.id, waitingOn: result.queuedMessage.waitingOn } : {}) };
-        return { exitCode: 0, stdout: options.json ? JSON.stringify(receipt) : `${result.delivery === "queued" ? "Queued for" : "Sent to"} ${printable(bot.name)} (${bot.id}), conversation ${threadId}. This confirms delivery acceptance, not a reply.` };
       } catch (error) { return { exitCode: 1, stderr: error instanceof Error ? error.message : String(error) }; }
     },
   });
@@ -226,22 +256,11 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
       threads.push(...page);
       if (page.length < 100) break;
     }
-    const byId = new Map(threads.map(thread => [thread.id, thread]));
-    const direct = new Map(store.bindings().map(binding => [binding.threadId, binding.botId]));
+    const owners = await listedOwners(bb, store, threads);
     const botRows = new Map<string, typeof threads>();
     for (const thread of threads) {
       if (thread.archivedAt || thread.deletedAt) continue;
-      let id: string | null = thread.id;
-      let owner: string | undefined;
-      const visited = new Set<string>();
-      while (id && !visited.has(id)) {
-        visited.add(id);
-        owner = direct.get(id);
-        if (owner) break;
-        const ancestor = byId.get(id);
-        if (!ancestor) { owner = await resolveOwner(id, false) ?? undefined; break; }
-        id = ancestor.parentThreadId ?? ancestor.sourceThreadId;
-      }
+      const owner = owners.get(thread.id);
       if (!owner) continue;
       if (thread.visibility !== "hidden") {
         const rows = botRows.get(owner) ?? []; rows.push(thread); botRows.set(owner, rows);
@@ -259,9 +278,17 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
     if (!ctx.threadId) return null;
     // Verify the invoking conversation exists; never accept a caller-supplied bot name.
     await bb.sdk.threads.get({ threadId: ctx.threadId });
-    const id = await resolveOwner(ctx.threadId, false);
+    const id = await resolveOwner(ctx.threadId);
     return { threadId: ctx.threadId, bot: id ? store.require(id) : null };
   }
+}
+
+function formatRetirement({ botId, name, retiredAt, changed }: RetirementResult): string {
+  const who = `${printable(name)} (${botId})`;
+  if (retiredAt) return changed
+    ? `Retired ${who} at ${retiredAt}. It stays in bb bots list; bb bots message to its desk, new conversations and desk changes are refused.`
+    : `${who} was already retired at ${retiredAt}. Nothing changed.`;
+  return changed ? `Unretired ${who}. bb bots message to its desk, new conversations and desk changes work again.` : `${who} is not retired. Nothing changed.`;
 }
 
 function formatDeskResults(results: readonly DeskReplaceResult[], name: (botId: string) => string): string {

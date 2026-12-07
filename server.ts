@@ -1,8 +1,9 @@
+import { loadThreadOwner, threadOwnership, type OwnershipThread } from "./lib/thread-ownership";
 import { rmSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi, NewThreadRequest, PluginAgentConfigurationContext } from "@get-bb/plugin-sdk";
 import type { z } from "zod";
-import { rpcContract, stateReadSchema, stateMutationSchema, stateMutationToolSchema, stateMutationResultSchema, normalizeStateMutation, type BotMetadata, type BotStateMutation } from "./contract";
+import { rpcContract, stateReadSchema, stateMutationSchema, stateMutationToolSchema, stateMutationResultSchema, normalizeStateMutation, type BotMetadata, type BotStateMutation, type RetirementResult } from "./contract";
 import { createBotStore, EMPTY_HASHES, nextTimestamp } from "./lib/bot-store";
 import { applyState, BotStateConflictError, createPrivateBotState, stateContent } from "./lib/private-state";
 import { memoryFacts, mutateStateDocument } from "./lib/state-actions";
@@ -10,7 +11,7 @@ import { createLegacyImporter } from "./lib/migrate-bots";
 import { browseProjectDirectory, createWorkProject } from "./lib/project-creation";
 import { registerBotsCli } from "./lib/bots-cli";
 import { registerBotMentions } from "./lib/bot-mentions";
-import { listBotConversations } from "./lib/bot-conversations";
+import { listBotConversations, listedOwners, liveThreads } from "./lib/bot-conversations";
 import { botProjectContext } from "./lib/project-context";
 import { handoffStartRequest, type BotStartRequest } from "./lib/handoff";
 import { avatarMarkup } from "./lib/avatar-markup";
@@ -18,6 +19,7 @@ import { ownedConversationProjectId } from "./lib/worktree-launch";
 import { BOT_GUIDANCE, botInstructions } from "./lib/bot-instructions";
 import { MEMORY_MAX_CHARS, validateMemory } from "./lib/memory-limit";
 import { createDeskService } from "./lib/desk-service";
+import { refuseRetired } from "./lib/retirement";
 export { rpcContract, avatarSchema } from "./contract";
 export type { BotAvatar, BotMetadata, BotSection, ProjectCreateInput } from "./contract";
 
@@ -38,6 +40,11 @@ export default async function plugin(bb: BbPluginApi) {
     void run.finally(() => { if (locks.get(key) === run) locks.delete(key); }).catch(() => {});
     return run;
   }
+  // Retirement and the new work it refuses (a start with its project join, a
+  // desk replacement) hold this per-bot lock end to end, so each finishes
+  // before a retirement or sees it before changing anything. Order: lifecycle,
+  // then registry, then the bot's own key. Nothing holding those takes it.
+  const lifecycle = <T>(botId: string, operation: () => Promise<T>) => serial(`lifecycle:${botId}`, operation);
   async function personalProjectId() {
     if (personalId) return personalId;
     const project = (await bb.sdk.projects.list({ includePersonal: true })).find((project) => project.kind === "personal");
@@ -47,27 +54,51 @@ export default async function plugin(bb: BbPluginApi) {
   }
   // Configuration may inspect a fork before its creation handler finishes.
   // Keep reads pure so they cannot preempt the atomic inherited bind + join.
-  function owner(context: { id: string; parentThreadId?: string | null; sourceThreadId?: string | null }) {
-    const explicit = store.owner(context.id);
-    if (explicit) return explicit;
-    const inherited = (context.parentThreadId && store.owner(context.parentThreadId)) || (context.sourceThreadId && store.owner(context.sourceThreadId));
-    return inherited || null;
+  // BB configures agents synchronously. Keep only ancestry links for that lookup.
+  const observed = new Map<string, OwnershipThread>();
+  function observe(row: OwnershipThread) {
+    if (row.parentThreadId || row.sourceThreadId) {
+      observed.set(row.id, { id: row.id, parentThreadId: row.parentThreadId, sourceThreadId: row.sourceThreadId });
+    } else observed.delete(row.id);
   }
-  async function resolveOwner(threadId: string, persist = true): Promise<string | null> {
-    const chain: string[] = [];
-    let current: string | null = threadId;
-    let botId: string | null = null;
-    while (current && !chain.includes(current)) {
-      const explicit = store.owner(current);
-      if (explicit) { botId = explicit; break; }
-      const thread = await bb.sdk.threads.get({ threadId: current });
-      chain.push(current);
-      botId = (thread.parentThreadId && store.owner(thread.parentThreadId)) || (thread.sourceThreadId && store.owner(thread.sourceThreadId)) || null;
-      if (botId) break;
-      current = thread.parentThreadId ?? thread.sourceThreadId;
+  async function observeLiveThreads() {
+    try {
+      const rows = await liveThreads(bb, true);
+      for (const row of rows) observe(row);
+      await listedOwners(bb, store, rows, observe);
+    } catch {
+      // Direct bindings are available offline. Dispatch supplies authoritative
+      // thread data for an inherited conversation if the snapshot is incomplete.
+      bb.log.warn("Could not load all conversation ancestry for synchronous configuration.");
     }
-    if (botId && persist) for (const id of chain) store.bind(id, botId);
-    return botId;
+  }
+  function owner(context: PluginAgentConfigurationContext["thread"]) {
+    const result = threadOwnership(context.id, store.owner, id => id === context.id ? context : observed.get(id));
+    return "botId" in result ? result.botId : null;
+  }
+  function resolveOwner(threadId: string, rows = new Map<string, OwnershipThread>()) {
+    return loadThreadOwner(threadId, store.owner, rows, async id => {
+      const row = await bb.sdk.threads.get({ threadId: id });
+      observe(row);
+      return row;
+    });
+  }
+  function requireActiveOwner(botId: string | null) {
+    if (botId) refuseRetired(store.require(botId));
+  }
+  async function requireOwner(threadId: string, botId: string, message: string) {
+    const current = await resolveOwner(threadId);
+    if (current !== botId) {
+      requireActiveOwner(current);
+      throw new Error(message);
+    }
+  }
+  // Native moves bypass plugin locks. Only undo our own parent write if it
+  // is still present, preserving a subsequent move of the conversation itself.
+  async function restoreParent(threadId: string, attempted: string, previous: string | null) {
+    const current = await bb.sdk.threads.get({ threadId });
+    if (current.parentThreadId === attempted) observe(await bb.sdk.threads.update({ threadId, parentThreadId: previous }));
+    publish();
   }
   async function validateLinks(ids: string[]) {
     if (new Set(ids).size !== ids.length) throw new Error("A project can only be linked once");
@@ -128,20 +159,27 @@ export default async function plugin(bb: BbPluginApi) {
   }
   type RoutingThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
   async function routeNewThread(thread: RoutingThread, atCreation: boolean) {
+    observe(thread);
     const existing = store.owner(thread.id);
     if (existing) return existing;
     // Our creation request carries a durable explicit choice. A fire-and-forget
     // creation event must not let the project default claim it before dispatch.
     if (atCreation && thread.originPluginId === bb.pluginId) return null;
-    const inherited = thread.parentThreadId || thread.sourceThreadId ? await resolveOwner(thread.id, false) : null;
+    const ancestry = new Map<string, OwnershipThread>([[thread.id, thread]]);
+    const inherited = thread.parentThreadId || thread.sourceThreadId ? await resolveOwner(thread.id, ancestry) : null;
     if (inherited) {
       let projectToJoin: string | null = null;
+      let current: string | null = inherited;
       if (atCreation || thread.status === "pending") {
         const projects = await bb.sdk.projects.list();
         const legacyHome = store.list().some((bot) => bot.legacyHomeProjectId === thread.projectId);
         if (!legacyHome && projects.some((project) => project.id === thread.projectId && project.kind === "standard")) projectToJoin = thread.projectId;
+        // Project discovery yields to native moves, including moves of an
+        // unbound ancestor. Use fresh host rows for the bind + join.
+        current = await resolveOwner(thread.id);
       }
-      const adopted = store.adoptInherited(thread.id, inherited, projectToJoin);
+      if (!current) return null;
+      const adopted = store.adoptInherited(thread.id, current, projectToJoin);
       if (adopted.joined) await state.mirror(store.require(adopted.botId));
       if (adopted.changed) publish();
       return adopted.botId;
@@ -230,11 +268,20 @@ export default async function plugin(bb: BbPluginApi) {
   // The staged bb-bot-start token binds the thread in message.dispatch, before
   // first-turn agent configuration. This wins over parent/fork inheritance, so a
   // child spawned under another bot's conversation is never captured by it.
-  async function startBotConversation(botId: string, request: BotStartRequest, options: StartOptions) {
+  function startBotConversation(botId: string, request: BotStartRequest, options: StartOptions) {
+    return lifecycle(botId, () => startWithinLifecycle(botId, request, options));
+  }
+  // Callers hold the bot's lifecycle lock. Checked before the join, so a
+  // refused start leaves membership alone.
+  async function startWithinLifecycle(botId: string, request: BotStartRequest, options: StartOptions) {
+    refuseRetired(store.require(botId));
+    const parent = options.parentThreadId;
+    if (parent) requireActiveOwner(await resolveOwner(parent));
     if (request.projectId !== await personalProjectId()) await updateProjectRole(botId, "join", request.projectId);
     return serial(botId, async () => {
       const bot = await state.prepare(botId);
       await validateConversationProject(bot, request.projectId);
+      if (parent) requireActiveOwner(await resolveOwner(parent));
       const token = randomUUID(); store.stageStart(token, botId, request.projectId);
       const thread = await bb.sdk.threads.spawn({
         ...request,
@@ -247,6 +294,14 @@ export default async function plugin(bb: BbPluginApi) {
       if (options.main === "set" || (options.main === "if-missing" && !store.require(botId).mainThreadId)) { const latest = store.require(botId); store.save({ ...latest, mainThreadId: thread.id, updatedAt: nextTimestamp(latest.updatedAt) }); }
       const appendAfter = options.appendAfter;
       if (appendAfter) store.mutate(botId, (latest) => ({ ...latest, threadOrder: [...new Set([...(latest.threadOrder ?? []), ...appendAfter].filter(id => id !== thread.id)), thread.id], updatedAt: nextTimestamp(latest.updatedAt) }));
+      if (parent) {
+        try {
+          requireActiveOwner(await resolveOwner(parent));
+        } catch (error) {
+          await restoreParent(thread.id, parent, null);
+          throw new Error(`Handoff ${thread.id} started for ${bot.name}. Nesting refused. ${error instanceof Error ? error.message : error}`);
+        }
+      }
       publish(); return { threadId: thread.id, projectId: thread.projectId };
     });
   }
@@ -254,7 +309,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function spawnHandoff(bot: BotMetadata, { input, parentThreadId, title }: { input: NewThreadRequest["input"]; parentThreadId: string; title?: string }) {
     const prepared = await serial(bot.id, () => state.prepare(bot.id));
     const personal = await personalProjectId();
-    const { rows, roots } = await listBotConversations(bb, prepared, resolveOwner);
+    const { rows, roots } = await listBotConversations(bb, store, prepared);
     const legacyHomes = new Set(store.list().map((entry) => entry.legacyHomeProjectId));
     const projects = (await bb.sdk.projects.list()).filter((project) => project.kind === "standard" && !legacyHomes.has(project.id));
     const owned = ownedConversationProjectId({ bot: prepared, projects, owners: store.projectOwners(), personalProjectId: personal, main: roots[0] ?? null });
@@ -270,18 +325,28 @@ export default async function plugin(bb: BbPluginApi) {
     const created = await startBotConversation(bot.id, handoffStartRequest(prepared, projectId, personal, input), { main: "keep", ...(nested ? { parentThreadId } : {}), title, appendAfter: rows.map((row) => row.id) });
     return { ...created, nested };
   }
+  // Retiring keeps the bot listed with its bindings and main pointer; it only
+  // refuses new work. Repeating either direction changes nothing.
+  function setRetired(botId: string, retired: boolean): Promise<RetirementResult> {
+    return lifecycle(botId, () => serial(botId, async () => {
+      if (retired && !store.require(botId).retiredAt) await state.prepare(botId);
+      const { bot, changed } = store.transitionRetirement(botId, retired);
+      if (changed) { await state.mirror(bot); publish(); }
+      return { botId, name: bot.name, retiredAt: bot.retiredAt ?? null, changed };
+    }));
+  }
   const desks = createDeskService({
-    bb, store, resolveOwner, personalProjectId, publish,
+    bb, store, personalProjectId, publish, requireOwner, restoreParent,
     prepare: (botId) => serial(botId, () => state.prepare(botId)),
-    start: (botId, request, title) => startBotConversation(botId, request, { main: "set", title }),
+    exclusive: lifecycle,
+    start: (botId, request, title) => startWithinLifecycle(botId, request, { main: "keep", title }),
     async changeSettings(botId, values, keys) {
       if (Object.keys(values).length) await applyBotState(botId, { target: "settings", action: "set", values });
       if (keys.length) await applyBotState(botId, { target: "settings", action: "unset", keys });
     },
   });
-  const contextOwner = (ctx: PluginAgentConfigurationContext) => owner(ctx.thread);
   bb.agents.configure((ctx) => {
-    const botId = contextOwner(ctx);
+    const botId = owner(ctx.thread);
     const bot = botId ? store.get(botId) : null;
     return bot ? { tools: ["bot_read_state", "bot_update_state"], skills: ["bots-sidebar"], instructions: botInstructions(bot, botProjectContext(bot, ctx.project, store)) } : { tools: [], skills: [] };
   });
@@ -304,6 +369,8 @@ export default async function plugin(bb: BbPluginApi) {
       return JSON.stringify(await applyBotState(botId, stateMutationSchema.parse(normalizeStateMutation(change))));
     },
   });
+  // Retirement never refuses native dispatch, desk included: children's
+  // reports and wakes must keep arriving. The plugin's own paths refuse new work.
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
     for (const block of ctx.input.blocks) {
       if (block.type !== "text" || block.visibility !== "agent-only") continue;
@@ -320,12 +387,28 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.events.on("thread.created", async ({ thread }) => { await routeNewThread(thread, true); });
 
-  registerBotsCli(bb, store, resolveOwner, spawnHandoff, desks);
+  bb.events.on("experimental_thread.parentChanged", ({ thread }) => { observe(thread); publish(); });
+  bb.events.on("thread.deleted", ({ thread }) => { observed.delete(thread.id); publish(); });
+  if (store.list().length) await observeLiveThreads();
+
+  registerBotsCli(bb, store, resolveOwner, spawnHandoff, desks, setRetired, lifecycle);
   registerBotMentions(bb, store);
 
   bb.rpc.register(rpcContract, {
     project_browse: ({ hostId, path }) => browseProjectDirectory(bb, { hostId, path }),
     project_create: (input) => serial("project-create", () => serial(`project-create:${input.requestId}`, () => createWorkProject(bb, store, input))),
+    conversation_owners: async ({ threadIds }) => {
+      const rows = new Map<string, OwnershipThread>();
+      const load = async (id: string) => {
+        if (rows.size >= 4096) throw new Error("Conversation ancestry exceeds the lookup limit");
+        return bb.sdk.threads.get({ threadId: id });
+      };
+      const owners = [];
+      for (const threadId of new Set(threadIds)) {
+        owners.push({ threadId, botId: await loadThreadOwner(threadId, store.owner, rows, load) });
+      }
+      return { owners };
+    },
     bots_list: async () => {
       const warnings = await importLegacy();
       await Promise.all(store.list().map((bot) => serial(bot.id, () => state.prepare(bot.id))));
@@ -335,7 +418,8 @@ export default async function plugin(bb: BbPluginApi) {
       personalId = personal.id;
       const bots = store.list();
       const legacyHomes = new Set(bots.map((bot) => bot.legacyHomeProjectId));
-      return { bots, projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings: store.bindings(), sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
+      const threadBindings = store.bindings();
+      return { bots: bots.map((bot) => ({ ...bot, retiredAt: bot.retiredAt ?? null })), projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings, sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
     },
     bot_create: ({ name, role, hostId, avatar, sectionId, linkedProjectIds, ownedProjectIds, soul, memory, settings, launchPreset }) => serial("registry", async () => {
       await importLegacy(); await validateLinks(linkedProjectIds); if (ownedProjectIds) await validateLinks(ownedProjectIds); validateSection(sectionId);
@@ -381,29 +465,46 @@ export default async function plugin(bb: BbPluginApi) {
     visibility_set: ({ botId, hiddenUntilActivity }) => serial(botId, async () => {
       const bot = store.require(botId); const next = store.save({ ...bot, hiddenUntilActivity, hiddenAt: hiddenUntilActivity ? Date.now() : null, updatedAt: nextTimestamp(bot.updatedAt) }); publish(); return next;
     }),
+    retirement_set: ({ botId, retired }) => setRetired(botId, retired),
     main_set: ({ botId, threadId }) => serial(botId, async () => {
-      if (await resolveOwner(threadId) !== botId) throw new Error("Conversation does not belong to this bot");
+      // Moving a retired bot's desk would refuse messages into a live conversation.
+      refuseRetired(store.require(botId));
       const thread = await bb.sdk.threads.get({ threadId });
       if (thread.archivedAt !== null) throw new Error("Restore this conversation before making it main");
-      const latest = store.require(botId);
-      const next = store.save({ ...latest, mainThreadId: threadId, updatedAt: nextTimestamp(latest.updatedAt) }); publish(); return next;
+      await requireOwner(threadId, botId, "Conversation does not belong to this bot");
+      const next = store.setMain(botId, threadId); publish(); return next;
     }),
     conversation_create: async ({ botId, request, makeMain }) => ({ threadId: (await startBotConversation(botId, request, { main: makeMain ? "set" : "if-missing" })).threadId }),
     conversation_fork: async ({ botId, sourceThreadId, request }) => serial(botId, async () => {
       const bot = await state.prepare(botId);
+      refuseRetired(bot);
       const source = await bb.sdk.threads.get({ threadId: sourceThreadId });
       if (source.archivedAt !== null || source.deletedAt !== null) throw new Error("The source conversation is archived or deleted.");
-      if (await resolveOwner(sourceThreadId, false) !== botId) throw new Error("The source conversation does not belong to this bot.");
+      await requireOwner(sourceThreadId, botId, "The source conversation does not belong to this bot.");
       if (request.environment.type !== "reuse" || !source.environmentId) throw new Error("Forks must reuse the source conversation’s environment.");
       if (request.environment.environmentId !== source.environmentId) throw new Error("The fork environment must match the source conversation.");
       if (request.projectId !== source.projectId) throw new Error("Forks must stay in the source project.");
-      const thread = await bb.sdk.threads.fork({ sourceThreadId, environment: request.environment, input: request.input, permissionMode: request.permissionMode });
+      const thread = await bb.sdk.threads.fork({ sourceThreadId, environment: request.environment, permissionMode: request.permissionMode });
+      // A fork source is immutable. Leave the fork idle until we can validate
+      // its source after the host write and bind it before first dispatch.
+      try {
+        const fork = await bb.sdk.threads.get({ threadId: thread.id });
+        if (fork.parentThreadId) requireActiveOwner(await resolveOwner(fork.parentThreadId));
+        await requireOwner(sourceThreadId, botId, "The source conversation changed bots.");
+      } catch (error) {
+        throw new Error(`Fork ${thread.id} was created without a prompt. ${error instanceof Error ? error.message : error}`);
+      }
       store.bind(thread.id, bot.id);
       publish();
+      try {
+        if (request.input.length) await bb.sdk.threads.send({ threadId: thread.id, input: request.input, mode: "queue-if-active" });
+      } catch (error) {
+        throw new Error(`Fork ${thread.id} was created. Its first message failed: ${error instanceof Error ? error.message : error}`);
+      }
       return { threadId: thread.id };
     }),
     conversation_reorder: ({ botId, threadId, targetThreadId, position }) => serial(botId, async () => {
-      const { rows } = await listBotConversations(bb, store.require(botId), resolveOwner);
+      const { rows } = await listBotConversations(bb, store, store.require(botId));
       const source = rows.find(row => row.id === threadId);
       const target = rows.find(row => row.id === targetThreadId);
       if (!source || !target) throw new Error("Both conversations must be visible and belong to this bot. Refresh and try again.");
@@ -431,17 +532,54 @@ export default async function plugin(bb: BbPluginApi) {
         const ancestor = await bb.sdk.threads.get({ threadId: current });
         current = ancestor.parentThreadId;
       }
-      await bb.sdk.threads.update({ threadId, parentThreadId });
-      publish();
-      return { ok: true } as const;
+      async function affectedOwners(previous: OwnershipThread) {
+        const rows = new Map<string, OwnershipThread>([[threadId, previous]]);
+        const destination = await resolveOwner(parentThreadId, rows);
+        const before = await resolveOwner(threadId, rows);
+        rows.set(threadId, { ...previous, parentThreadId });
+        const after = await resolveOwner(threadId, rows);
+        return new Set((before === after ? [destination] : [destination, before, after]).filter(id => id !== null));
+      }
+      const affected = await affectedOwners(thread);
+      function check(owners: Set<string>) {
+        for (const id of owners) requireActiveOwner(id);
+        for (const id of owners) {
+          if (!affected.has(id)) throw new Error("Conversation ownership changed during the move. Try again.");
+        }
+      }
+      let move = async () => {
+        const previous = await bb.sdk.threads.get({ threadId });
+        check(await affectedOwners(previous));
+        observe(await bb.sdk.threads.update({ threadId, parentThreadId }));
+        try {
+          // Re-read every parent/source from BB, including the previous
+          // branch. The destination may have moved during threads.update.
+          check(await affectedOwners(previous));
+        } catch (error) {
+          await restoreParent(threadId, parentThreadId, previous.parentThreadId);
+          throw error;
+        }
+        publish();
+        return { ok: true } as const;
+      };
+      for (const botId of affected) {
+        const next = move;
+        move = () => serial(botId, next);
+      }
+      return move();
     }),
     conversation_unassign: ({ threadId }) => serial("registry", async () => {
+      // A retired bot keeps its desk pointer for bots_list readers.
+      const current = store.owner(threadId);
+      const owner = current ? store.get(current) : null;
+      if (owner?.retiredAt && owner.mainThreadId === threadId) refuseRetired(owner);
       const botId = store.unbind(threadId); if (botId) publish(); return { ok: true as const, botId };
     }),
     conversation_assign: ({ botId, threadId, placeFirst }) => serial("registry", () => serial(botId, async () => {
-      const bot = store.require(botId); const thread = await bb.sdk.threads.get({ threadId });
+      const bot = store.require(botId); refuseRetired(bot);
+      const thread = await bb.sdk.threads.get({ threadId });
       if (thread.archivedAt || thread.deletedAt) throw new Error("Restore this conversation before assigning it.");
-      const existing = await resolveOwner(threadId, false);
+      const existing = await resolveOwner(threadId);
       if (existing && existing !== botId) throw new Error("Conversation already belongs to another bot");
       if (store.owner(threadId) === botId) {
         // Dropping a bot's own conversation on it with placeFirst moves it to the top.
@@ -454,7 +592,9 @@ export default async function plugin(bb: BbPluginApi) {
       // must win without leaving an unwanted membership behind.
       // Explicit false is an outside drop at the end; omitted preserves dialog ordering.
       const appendAfter = placeFirst === false
-        ? (await listBotConversations(bb, store.require(botId), resolveOwner)).rows.map(row => row.id) : undefined;
+        ? (await listBotConversations(bb, store, store.require(botId))).rows.map(row => row.id) : undefined;
+      const current = await resolveOwner(threadId);
+      if (current && current !== botId) throw new Error("Conversation already belongs to another bot");
       const assigned = store.adoptInherited(threadId, botId, needsLink ? thread.projectId : null, placeFirst, appendAfter);
       if (assigned.botId !== botId) throw new Error("Conversation already belongs to another bot");
       if (assigned.joined) await state.mirror(store.require(botId));

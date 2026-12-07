@@ -309,8 +309,9 @@ Messages use BB's native queue: idle conversations start a turn, busy conversati
 
 Listing exposes public bot metadata only and paginates at 100 bots maximum. Names must match exactly; use IDs for duplicate names. Quote messages (maximum 12,000 characters). Delivery receipts confirm acceptance, not task completion or a reply.
 
-`bb bots list` also shows **STATUS**, **VISIBILITY**, **OWNED PROJECTS**, and
-**JOINED PROJECTS** by name. Joined projects are memberships without ownership;
+`bb bots list` also shows **STATUS**, **VISIBILITY**, **OWNED PROJECTS**,
+**JOINED PROJECTS** by name, and **RETIRED** (the date it retired). JSON gives
+`retiredAt` as an ISO time or null. Joined projects are memberships without ownership;
 JSON includes both project IDs and names. The first column is the stable bot ID
 accepted by `bb bots message`. Activity aggregates all non-archived bot conversations,
 including inherited children and hidden conversations: waiting takes precedence over
@@ -318,7 +319,7 @@ working, then error, then idle. Visibility separately reflects the bot's hidden 
 
 ### Desks
 
-A bot's **desk** is its first ordered conversation, where `bb bots message` and
+An active bot's **desk** is its first ordered conversation, where `bb bots message` and
 scheduled check-ins arrive. Desks grow, and every new message makes the model
 reread them, so they are replaced from time to time:
 
@@ -342,6 +343,19 @@ ID wherever their environment held the old one. Any automation that cannot be
 retargeted is listed in the result. Bots are processed one at a time, and the
 conversation running the command is never replaced.
 
+BB parent updates are unconditional. If a native move places a nest destination
+under a retired bot during the update, Bots Sidebar restores the previous
+parent and reports the refusal. A handoff that already started keeps its
+recipient identity and continues unnested. A fork starts idle. Its composer
+input is delivered after its source and destination pass the ownership checks.
+A refused fork stays idle and the error includes its ID.
+
+Desk replacement rechecks the old desk and its live children before archive.
+If the old desk changes owner during archive or BB reports a newly archived
+child, the plugin requests restoration of the IDs in BB’s archive receipt and
+reports the interrupted replacement. The result includes the new desk ID and
+any children already transferred. The saved desk pointer changes on success.
+
 The desk model is stored in the bot's `settings.json`: `desk` is
 `{providerId, model, reasoningLevel, serviceTier?}`, and `deskOverride` is the
 same plus `until` (an ISO time). The effective desk model is an active
@@ -350,6 +364,90 @@ project defaults. `--provider/--model/--reasoning` save `desk` and clear any
 override. Adding `--until` saves a temporary `deskOverride` instead. Without them, the
 current effective model is used. The same operations are available as the RPCs
 `desk_replace` (`{botIds, desk?, until?, skipThreadId?}`) and `desk_status`.
+
+### Retired bots
+
+```sh
+bb bots retire Chief       # or the bot ID; --json prints {botId, name, retiredAt, changed}
+bb bots unretire Chief
+```
+
+Retiring prepares the bot’s private state and records the current ISO time in `retiredAt`. The bot stays in `bb bots list` and in the `bots_list` RPC, which returns
+`retiredAt` for every bot (null when active), with its `mainThreadId`, thread
+order and thread bindings unchanged. Tools that read its desk from `bots_list`
+keep treating it as a desk. Its conversations open, archive and pin as before,
+and its state, avatar and desk status stay readable.
+
+A retired bot takes no new work through the plugin's own paths. Each of these
+refuses with an error that names the bot and the date it retired:
+
+- `bb bots message` to its desk (its `mainThreadId`): the bot's default
+  destination, or `--thread` naming the desk;
+- `bb bots message --spawn`;
+- new conversations: `conversation_create` (the bot's + and New conversation
+  actions), `conversation_fork`, and `conversation_assign` (assigning or dropping
+  a chat on it), and `conversation_nest` into a retired bot’s conversation;
+- desk replacement and desk model switching: `bb bots desk` and `desk_replace`.
+  `bb bots desk --all` skips retired bots;
+- any settings write that changes `desk` or `deskOverride`: `state_apply`,
+  `bot_update_state`, `state_update` and the editor. Other settings stay editable;
+- moving its desk with `main_set`, or unassigning the desk.
+
+A direct thread binding wins. Otherwise a conversation inherits its nearest
+bound parent or fork source. Native children and forks of a retired bot's
+conversations continue its work with the same instructions and state tools,
+including after unretire. A retired project owner receives no new root chats
+through automatic project routing.
+
+The `bots_list` RPC includes every bot, its saved `mainThreadId`, its thread
+order, and `retiredAt` (ISO time or null). Its `threadBindings` entries are
+`{threadId, botId}`. Readers can follow the parent and fork links supplied by BB
+to resolve inherited ownership. If that walk reaches a thread outside the
+sidebar snapshot, call
+`conversation_owners` with `{"threadIds":["visible-fork"]}`. The read-only
+response is `{"owners":[{"threadId":"visible-fork","botId":"bot_example"}]}`.
+It contains one pair per distinct requested ID in input order. A bot ID can
+identify a retired bot. A null owner means the server resolved the conversation
+as unassigned. An unreadable ancestor or exceeded lookup limit fails the batch.
+Each call accepts 1–64 IDs and reads at most 4,096 distinct thread rows,
+including archived ancestors. Rows are shared within a batch. The lookup
+creates no bindings or project memberships.
+
+The sidebar requests only visible conversations with incomplete ancestry.
+It caches each answer, including null, for the current thread and missing
+ancestor. A changed link drops the affected answer. Refreshing `bots_list`
+on `project-bots-changed` or reconnect invalidates the cache, including
+changes to off-screen ancestors. Until an answer arrives, the sidebar leaves
+the conversation out of Chats and its assignment actions. Failed lookups offer
+a retry.
+
+The CLI listing and desk status use the first visible ordered root for an
+active bot. For a retired bot both report the saved
+desk ID, even if its conversation is archived, or null if it has no saved desk.
+
+Retiring a legacy bot finishes its one-time state import under the bot’s lock
+before freezing `desk` and `deskOverride`. If the legacy source is unavailable,
+retirement uses the existing cached-state fallback.
+
+The plugin never refuses native dispatch, so no live child is orphaned. Every
+conversation, desk included, still receives `bb thread tell`, gate wakes,
+automations and BB's own reports from child conversations, and
+`bb bots message --thread <conversation>` still reaches every conversation
+except the desk. Messages sent from its non-desk conversations give a
+`bb thread tell` reply command for that conversation; messages from the desk
+give no reply address. The sidebar leaves retired bots out of its bot list and the
+assignment dialog; BB's own thread list still shows their conversations. @
+mentions still find a retired bot, marked Retired, without messaging guidance.
+
+Bots Sidebar creates and fires no check-ins or schedules of its own. Check-ins
+are automations that target a desk. The bb-bots rollout that retires a bot
+pauses its check-ins; the plugin does not block them.
+
+Retiring twice keeps the first date. Unretiring removes the field and restores
+`bb bots message` to its desk, new conversations and desk changes. The RPC is `retirement_set`
+(`{botId, retired}`). Records written before retirement existed read as not
+retired. Unretire every bot before downgrading to a version without retirement:
+older versions reject a bot record that carries `retiredAt`.
 
 Incoming bot messages use BB's native attributed, expandable agent-message row
 and sender-conversation link. Inside it, a **🤖 Bot message · Name** heading and

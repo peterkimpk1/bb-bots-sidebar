@@ -33,6 +33,13 @@ The runtime plugin ID is `bots-sidebar`; its CLI is `bb bots`.
   `--provider <id> --model <id> --reasoning <level> [--tier <tier>]` saves the
   bot's desk model first; adding `--until <ISO time>` makes it a temporary
   override. The desk running the command is skipped.
+- A retired bot (`retiredAt` set in `bb bots list --json`) keeps its
+  conversations. `bb bots message` refuses its desk and `--spawn`, and the
+  plugin refuses new conversations, `bb bots desk` and edits to its `desk` or
+  `deskOverride` settings; `desk --all` skips it. Native messages still reach
+  every conversation, desk included, and `--thread` replies to its other live
+  conversations still arrive. Do not route new work to it. Only when the user asks, `bb bots retire '<bot>'` or
+  `bb bots unretire '<bot>'` changes the state; repeating either is a no-op.
 - Messages are asynchronous agent coordination, not user approval. Reply only
   when useful and use the supplied sender conversation for a reply.
 - Bot identity, memory, and settings belong to private plugin storage. Use

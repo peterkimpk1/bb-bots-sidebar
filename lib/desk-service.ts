@@ -1,3 +1,4 @@
+import { listedOwners, liveThreads } from "./bot-conversations";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { BotMetadata } from "../contract";
@@ -6,6 +7,7 @@ import { nextTimestamp } from "./bot-store";
 import type { BotStartRequest } from "./handoff";
 import { conversationRoots, orderConversations } from "./conversation-order";
 import { ownedConversationProjectId } from "./worktree-launch";
+import { refuseRetired, reportedDeskId } from "./retirement";
 import { deskHandover, deskSettings, deskSettingsChange, deskStartRequest, deskTitle, effectiveDesk, type DeskModel, type DeskOverride, type DeskSource, type LiveChild } from "./desk";
 
 type ListedThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
@@ -25,9 +27,13 @@ export type DeskStatus = {
 
 export interface DeskDeps {
   bb: BbPluginApi; store: BotStore;
+  requireOwner(threadId: string, botId: string, message: string): Promise<void>;
+  restoreParent(threadId: string, attempted: string, previous: string | null): Promise<void>;
   prepare(botId: string): Promise<BotMetadata>;
   personalProjectId(): Promise<string>;
-  resolveOwner(threadId: string, persist?: boolean): Promise<string | null>;
+  /** Runs a whole per-bot replacement under the lock retirement takes. */
+  exclusive<T>(botId: string, operation: () => Promise<T>): Promise<T>;
+  /** Starts the new desk; the caller already holds exclusive(botId). */
   start(botId: string, request: BotStartRequest, title: string): Promise<{ threadId: string }>;
   changeSettings(botId: string, set: Settings, unset: string[]): Promise<void>;
   publish(): void;
@@ -46,35 +52,13 @@ const scriptSchema = z.looseObject({
   }),
 });
 
-export function createDeskService({ bb, store, prepare, personalProjectId, resolveOwner, start, changeSettings, publish }: DeskDeps) {
-  async function liveThreads(): Promise<ListedThread[]> {
-    const rows: ListedThread[] = [];
-    for (let offset = 0; ; offset += 100) {
-      const page = await bb.sdk.threads.list({ archived: false, includeHidden: true, offset, limit: 100 });
-      rows.push(...page.filter((row) => !row.archivedAt && !row.deletedAt));
-      if (page.length < 100) break;
-    }
-    return rows;
-  }
-  // One pass over live threads; ownership follows the nearest bound ancestor,
-  // exactly as listBotConversations resolves it, without a get per row.
+export function createDeskService({ bb, store, prepare, personalProjectId, exclusive, start, changeSettings, publish, requireOwner, restoreParent }: DeskDeps) {
   async function desksByBot(threads: readonly ListedThread[]) {
-    const byId = new Map(threads.map((thread) => [thread.id, thread]));
-    const direct = new Map(store.bindings().map((binding) => [binding.threadId, binding.botId]));
+    const owners = await listedOwners(bb, store, threads);
     const rows = new Map<string, ListedThread[]>();
     for (const thread of threads) {
       if (thread.visibility === "hidden") continue;
-      let id: string | null = thread.id;
-      let owner: string | null = null;
-      const seen = new Set<string>();
-      while (id && !seen.has(id)) {
-        seen.add(id);
-        owner = direct.get(id) ?? null;
-        if (owner) break;
-        const ancestor = byId.get(id);
-        if (!ancestor) { owner = await resolveOwner(id, false); break; }
-        id = ancestor.parentThreadId ?? ancestor.sourceThreadId;
-      }
+      const owner = owners.get(thread.id);
       if (owner) rows.set(owner, [...(rows.get(owner) ?? []), thread]);
     }
     return new Map(store.list().map((bot) => [bot.id, conversationRoots(orderConversations(rows.get(bot.id) ?? [], bot.threadOrder))[0] ?? null]));
@@ -96,13 +80,15 @@ export function createDeskService({ bb, store, prepare, personalProjectId, resol
   }
 
   async function status(): Promise<DeskStatus[]> {
-    const threads = await liveThreads();
+    const threads = await liveThreads(bb, true);
     const desks = await desksByBot(threads);
+    const byId = new Map(threads.map(thread => [thread.id, thread]));
     return Promise.all(store.list().map(async (bot) => {
-      const desk = desks.get(bot.id) ?? null;
+      const deskId = reportedDeskId(bot, desks.get(bot.id)?.id);
+      const desk = deskId ? byId.get(deskId) : null;
       const effective = effectiveDesk(bot);
       const base = { botId: bot.id, name: bot.name, ...deskSettings(bot.settings), effective: effective.model, effectiveSource: effective.source };
-      if (!desk) return { ...base, deskId: null, deskTitle: null, providerId: null, model: null, reasoningLevel: null, contextTokens: null, liveChildren: 0 };
+      if (!desk) return { ...base, deskId, deskTitle: null, providerId: null, model: null, reasoningLevel: null, contextTokens: null, liveChildren: deskId ? children(threads, deskId).length : 0 };
       const [running, context] = await Promise.all([runningModel(desk.id), bb.sdk.threads.context({ threadId: desk.id }).catch(() => null)]);
       return {
         ...base, deskId: desk.id, deskTitle: desk.title ?? desk.titleFallback, providerId: desk.providerId,
@@ -158,9 +144,19 @@ export function createDeskService({ bb, store, prepare, personalProjectId, resol
     return ownedConversationProjectId({ bot, projects, owners: store.projectOwners(), personalProjectId: personal, main: null }) ?? personal;
   }
 
-  async function replaceOne(botId: string, request: DeskReplaceRequest, threads: readonly ListedThread[], old: ListedThread | null, now: number): Promise<DeskReplaceResult> {
-    const result: DeskReplaceResult = { botId, oldDeskId: old?.id ?? null, newDeskId: null, moved: [], automationsRetargeted: [] };
+  async function replaceExclusive(botId: string, request: DeskReplaceRequest, now: number): Promise<DeskReplaceResult> {
+    const result: DeskReplaceResult = { botId, oldDeskId: null, newDeskId: null, moved: [], automationsRetargeted: [] };
     try {
+      // A retirement that landed while an earlier bot was replaced: refuse
+      // before any desk or model change.
+      refuseRetired(store.require(botId));
+      const threads = await liveThreads(bb, true);
+      const old = (await desksByBot(threads)).get(botId) ?? null;
+      result.oldDeskId = old?.id ?? null;
+      const checkOld = async () => {
+        if (old) await requireOwner(old.id, botId, "The selected desk changed bots. Refresh before replacing it.");
+      };
+      await checkOld();
       const change = deskSettingsChange(request.desk, request.until, now);
       if (change) await changeSettings(botId, change.set, change.unset);
       if (old && old.id === request.skipThreadId) return { ...result, skipped: "This desk is the conversation asking for the replacement; replace it from another conversation." };
@@ -170,16 +166,51 @@ export function createDeskService({ bb, store, prepare, personalProjectId, resol
       const live = old ? children(threads, old.id) : [];
       const projectId = await newDeskProject(bot, personal, old?.projectId ?? null);
       const input = [{ type: "text" as const, text: deskHandover(old?.id ?? null, live), mentions: [] }];
+      await checkOld();
       const created = await start(botId, deskStartRequest(bot, model, projectId, personal, input), deskTitle(bot.name));
       result.newDeskId = created.threadId;
       // Archiving a thread archives its children: move live work first.
-      for (const child of live) {
-        // Persist the notification policy before transferring ownership.
-        await bb.sdk.threads.update({ threadId: child.id, parentNotifications: "stuck" });
-        await bb.sdk.threads.update({ threadId: child.id, parentThreadId: created.threadId });
-        result.moved.push(child.id);
+      if (old) {
+        await checkOld();
+        // Use the live children after the handover, which may have taken
+        // long enough for native moves to change the list.
+        for (const { id } of await liveThreads(bb, true, old.id)) {
+          const child = await bb.sdk.threads.get({ threadId: id });
+          if (child.parentThreadId !== old.id || child.archivedAt || child.deletedAt) continue;
+          await checkOld();
+          await requireOwner(created.threadId, botId, "The new desk changed bots during replacement.");
+          const quiet = await bb.sdk.threads.update({ threadId: id, parentNotifications: "stuck" });
+          if (quiet.parentThreadId !== old.id) continue;
+          await bb.sdk.threads.update({ threadId: id, parentThreadId: created.threadId });
+          try {
+            await checkOld();
+            await requireOwner(created.threadId, botId, "The new desk changed bots during replacement.");
+          } catch (error) {
+            await restoreParent(id, created.threadId, old.id);
+            throw error;
+          }
+          result.moved.push(id);
+        }
+        if ((await bb.sdk.threads.list({ parentThreadId: old.id, archived: false, includeHidden: true, limit: 1 })).length) {
+          throw new Error("The old desk acquired another live child. It is still open.");
+        }
+        await checkOld();
+        const { archivedThreadIds } = await bb.sdk.threads.archive({ threadId: old.id });
+        try {
+          await checkOld();
+          if (archivedThreadIds.some(id => id !== old.id)) throw new Error("A live child arrived during archive. Desk replacement stopped.");
+        } catch (error) {
+          // BB reports the exact threads changed by this cascading archive.
+          // Restore only those rows, including any child that arrived late.
+          const failures: string[] = [];
+          for (const id of archivedThreadIds) {
+            try { await bb.sdk.threads.unarchive({ threadId: id }); }
+            catch { failures.push(id); }
+          }
+          if (failures.length) throw new Error(`${error instanceof Error ? error.message : error} Could not restore: ${failures.join(", ")}`);
+          throw error;
+        }
       }
-      if (old) await bb.sdk.threads.archive({ threadId: old.id });
       store.mutate(botId, (latest) => ({
         ...latest, mainThreadId: created.threadId,
         threadOrder: [created.threadId, ...(latest.threadOrder ?? []).filter((id) => id !== created.threadId && id !== old?.id)],
@@ -199,15 +230,14 @@ export function createDeskService({ bb, store, prepare, personalProjectId, resol
 
   async function replace(request: DeskReplaceRequest): Promise<DeskReplaceResult[]> {
     const botIds = [...new Set(request.botIds)];
-    for (const botId of botIds) store.require(botId);
+    // A retired bot keeps its desk and desk model as they are.
+    for (const botId of botIds) refuseRetired(store.require(botId));
     const now = Date.now();
     // Validate the request once, before any bot changes.
     deskSettingsChange(request.desk, request.until, now);
-    const threads = await liveThreads();
-    const desks = await desksByBot(threads);
     const results: DeskReplaceResult[] = [];
     // Sequential: each replacement spawns, moves and archives threads.
-    for (const botId of botIds) results.push(await replaceOne(botId, request, threads, desks.get(botId) ?? null, now));
+    for (const botId of botIds) results.push(await exclusive(botId, () => replaceExclusive(botId, request, now)));
     return results;
   }
 

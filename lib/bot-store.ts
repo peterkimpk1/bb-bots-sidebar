@@ -117,15 +117,31 @@ export function createBotStore(bb: BbPluginApi) {
         return { botId, changed: true, joined };
       }).immediate();
     },
+    transitionRetirement(botId: string, retired: boolean) {
+      return db.transaction(() => {
+        const current = this.require(botId);
+        if (Boolean(current.retiredAt) === retired) return { bot: current, changed: false };
+        const { retiredAt: _previous, ...bot } = current;
+        return { bot: save({ ...bot, ...(retired ? { retiredAt: new Date().toISOString() } : {}), updatedAt: nextTimestamp(bot.updatedAt) }), changed: true };
+      }).immediate();
+    },
     bindProjectDefault(threadId: string, projectId: string, createdAt: number): string | null {
       return db.transaction(() => {
-        if (owner(threadId)) return owner(threadId);
+        const existing = owner(threadId);
+        if (existing) return existing;
         const project = projectOwner(projectId);
-        // Treat the claim's entire millisecond conservatively: a pre-existing
-        // pending thread can share its timestamp with the ownership change.
-        if (!project || createdAt <= project.assignedAt) return null;
+        // The project claim must predate this new root. Only active owners
+        // accept project defaults; native parent/fork inheritance is separate.
+        if (!project || createdAt <= project.assignedAt || this.require(project.botId).retiredAt) return null;
         bind(threadId, project.botId);
         return project.botId;
+      }).immediate();
+    },
+    setMain(botId: string, threadId: string) {
+      return db.transaction(() => {
+        const bot = this.require(botId);
+        bind(threadId, botId);
+        return save({ ...bot, mainThreadId: threadId, updatedAt: nextTimestamp(bot.updatedAt) });
       }).immediate();
     },
     databasePath: db.name,

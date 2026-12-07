@@ -1,3 +1,4 @@
+import { threadOwnership } from "./thread-ownership";
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { orderConversations } from "./conversation-order";
 
@@ -7,26 +8,21 @@ export function isWorking(thread: PluginSidebarThread): boolean {
   return WORKING_INDICATORS.has(thread.indicator) || Object.values(thread.activity).some((count) => count > 0);
 }
 
-// Ownership is explicit (or inherited from the nearest bound ancestor), never
-// inferred from a project: several independent bots can link the same project.
 export function conversationOwners(
   threads: readonly PluginSidebarThread[],
   bindings: readonly { threadId: string; botId: string }[],
-): Map<string, string> {
+) {
   const direct = new Map(bindings.map(({ threadId, botId }) => [threadId, botId]));
-  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const byId = new Map(threads.map(row => [row.id, row]));
   const owners = new Map<string, string>();
-  for (const thread of threads) {
-    let id: string | null = thread.id;
-    const visited = new Set<string>();
-    while (id && !visited.has(id)) {
-      visited.add(id);
-      const owner = direct.get(id);
-      if (owner) { owners.set(thread.id, owner); break; }
-      id = byId.get(id)?.parentThreadId ?? null;
-    }
+  const missing = new Map<string, string>();
+  for (const row of threads) {
+    const result = threadOwnership(row.id, id => direct.get(id), id => byId.get(id));
+    if ("botId" in result) {
+      if (result.botId) owners.set(row.id, result.botId);
+    } else if (!row.isArchived && !row.isHidden) missing.set(row.id, result.missing);
   }
-  return owners;
+  return { owners, missing };
 }
 
 function buildConversationTree(threads: readonly PluginSidebarThread[], mainThreadId: string | null, activeThreadId: string | null) {
