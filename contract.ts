@@ -120,9 +120,14 @@ export const deskStatusSchema = z.object({
 }).strict();
 export type DeskStatusEntry = z.infer<typeof deskStatusSchema>;
 
+// Each live conversation's resolved owner: its binding, else its parent, then
+// its fork source. Readers whose thread data lacks fork sources rely on it.
+// Absent when the conversation listing failed.
+const threadOwnerSchema = z.object({ threadId: id, botId: id }).strict();
+
 export const rpcContract = defineRpcContract({
   conversation_owners: { input: z.object({ threadIds: z.array(id).min(1).max(OWNER_BATCH_SIZE) }).strict(), output: z.object({ owners: z.array(z.object({ threadId: id, botId: id.nullable() }).strict()).max(OWNER_BATCH_SIZE) }).strict() },
-  bots_list: { input: z.null(), output: z.object({ bots: z.array(listedBotSchema), hosts: z.array(hostSchema), sections: z.array(sectionSchema), projects: z.array(projectSchema), threadBindings: z.array(z.object({ threadId: id, botId: id }).strict()), warnings: z.array(z.string()), personalProjectId: id, projectOwners: z.array(projectOwnerSchema).optional() }).strict() },
+  bots_list: { input: z.null(), output: z.object({ bots: z.array(listedBotSchema), hosts: z.array(hostSchema), sections: z.array(sectionSchema), projects: z.array(projectSchema), threadBindings: z.array(z.object({ threadId: id, botId: id }).strict()), warnings: z.array(z.string()), personalProjectId: id, projectOwners: z.array(projectOwnerSchema).optional(), threadOwners: z.array(threadOwnerSchema).optional() }).strict() },
   project_browse: { input: projectBrowseInputSchema, output: projectBrowseOutputSchema },
   project_create: { input: projectCreateInputSchema, output: projectSchema },
   bot_create: { input: z.object({ ...editFields, hostId: id, launchPreset: launchPresetSchema.nullable().optional() }).strict(), output: metadataSchema },
