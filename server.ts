@@ -72,6 +72,16 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn("Could not load all conversation ancestry for synchronous configuration.");
     }
   }
+  // A failed listing must not break bots_list; readers fall back to bindings.
+  async function listedThreadOwners() {
+    try {
+      const owners = await listedOwners(bb, store, await liveThreads(bb, true), observe);
+      return [...owners].map(([threadId, botId]) => ({ threadId, botId }));
+    } catch {
+      bb.log.warn("Could not resolve conversation owners for bots_list.");
+      return undefined;
+    }
+  }
   function owner(context: PluginAgentConfigurationContext["thread"]) {
     const result = threadOwnership(context.id, store.owner, id => id === context.id ? context : observed.get(id));
     return "botId" in result ? result.botId : null;
@@ -412,14 +422,14 @@ export default async function plugin(bb: BbPluginApi) {
     bots_list: async () => {
       const warnings = await importLegacy();
       await Promise.all(store.list().map((bot) => serial(bot.id, () => state.prepare(bot.id))));
-      const [hosts, projects] = await Promise.all([bb.sdk.hosts.list(), bb.sdk.projects.list({ includePersonal: true })]);
+      const [hosts, projects, threadOwners] = await Promise.all([bb.sdk.hosts.list(), bb.sdk.projects.list({ includePersonal: true }), listedThreadOwners()]);
       const personal = projects.find((project) => project.kind === "personal");
       if (!personal) throw new Error("BB's personal project is unavailable");
       personalId = personal.id;
       const bots = store.list();
       const legacyHomes = new Set(bots.map((bot) => bot.legacyHomeProjectId));
       const threadBindings = store.bindings();
-      return { bots: bots.map((bot) => ({ ...bot, retiredAt: bot.retiredAt ?? null })), projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings, sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
+      return { bots: bots.map((bot) => ({ ...bot, retiredAt: bot.retiredAt ?? null })), projectOwners: store.projectOwners().map(({ projectId, botId }) => ({ projectId, botId })), warnings: [...warnings, ...state.warnings()], personalProjectId: personalId, threadBindings, ...(threadOwners ? { threadOwners } : {}), sections: store.sections(), hosts: hosts.map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })), projects: projects.filter((project) => project.kind === "standard" && !legacyHomes.has(project.id)).map((project) => ({ id: project.id, name: project.name })) };
     },
     bot_create: ({ name, role, hostId, avatar, sectionId, linkedProjectIds, ownedProjectIds, soul, memory, settings, launchPreset }) => serial("registry", async () => {
       await importLegacy(); await validateLinks(linkedProjectIds); if (ownedProjectIds) await validateLinks(ownedProjectIds); validateSection(sectionId);

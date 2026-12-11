@@ -401,7 +401,13 @@ through automatic project routing.
 
 The `bots_list` RPC includes every bot, its saved `mainThreadId`, its thread
 order, and `retiredAt` (ISO time or null). Its `threadBindings` entries are
-`{threadId, botId}`. Readers can follow the parent and fork links supplied by BB
+`{threadId, botId}`. Its `threadOwners` entries, also `{threadId, botId}`, name
+the resolved owner of every live conversation that belongs to a bot: its
+binding, else its parent, then its fork source, the same rule the sidebar and
+`bb bots` use. Readers whose thread data has no fork source can use them.
+`threadOwners` is absent when the conversation listing fails, and older
+versions never send it, so a reader should fall back to the bindings and parent
+links. Readers can follow the parent and fork links supplied by BB
 to resolve inherited ownership. If that walk reaches a thread outside the
 sidebar snapshot, call
 `conversation_owners` with `{"threadIds":["visible-fork"]}`. The read-only
